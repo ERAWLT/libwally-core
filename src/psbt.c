@@ -4747,7 +4747,7 @@ int wally_psbt_sign_bip32(struct wally_psbt *psbt,
     /* Go through each of the inputs */
     for (i = 0; ret == WALLY_OK && i < psbt->num_inputs; ++i) {
         unsigned char txhash[WALLY_TXHASH_LEN];
-        const unsigned char *script, *scriptcode;
+        const unsigned char *script = NULL, *scriptcode = NULL;
         size_t script_len, scriptcode_len, subindex = 0;
         struct ext_key *derived = NULL;
 
