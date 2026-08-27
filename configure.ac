@@ -1,5 +1,5 @@
 AC_PREREQ([2.60])
-AC_INIT([libwallycore],[1.4.0])
+AC_INIT([libwallycore],[1.5.6])
 AC_CONFIG_AUX_DIR([tools/build-aux])
 AC_CONFIG_MACRO_DIR([tools/build-aux/m4])
 AC_CONFIG_SRCDIR([src/mnemonic.h])
@@ -91,7 +91,17 @@ AC_ARG_ENABLE(secp256k1-tests,
 AC_ARG_ENABLE(asm,
     AS_HELP_STRING([--enable-asm],[enable assembly language implementations (default: yes)]),
     [asm=$enableval], [asm=yes])
+AC_ARG_ENABLE(fuzzing,
+    AS_HELP_STRING([--enable-fuzzing],[enable fuzzing support (default: no)]),
+    [fuzzing=$enableval], [fuzzing=no])
+AC_ARG_ENABLE(address-sanitizer,
+    AS_HELP_STRING([--enable-address-sanitizer],[enable address sanitizer (default: no)]),
+    [address_sanitizer=$enableval], [address_sanitizer=no])
+AC_ARG_ENABLE(ub-sanitizer,
+    AS_HELP_STRING([--enable-ub-sanitizer],[enable undefined behavior sanitizer (default: no)]),
+    [ub_sanitizer=$enableval], [ub_sanitizer=no])
 AM_CONDITIONAL([RUN_TESTS], [test "x$tests" = "xyes"])
+AM_CONDITIONAL([BUILD_FUZZ], [test "x$fuzzing" = "xyes"])
 AM_CONDITIONAL([BUILD_ELEMENTS], [test "x$elements" = "xyes"])
 AM_CONDITIONAL([WALLY_ABI_NO_ELEMENTS], [test "x$elements_abi" = "xno"])
 AM_CONDITIONAL([BUILD_STANDARD_SECP], [test "x$standard_secp" = "xyes"])
@@ -156,6 +166,23 @@ if test "x$builtin_memset" = "xno"; then
     AX_CHECK_COMPILE_FLAG([-fno-builtin-memset], [AM_CFLAGS="$AM_CFLAGS -fno-builtin"])
 fi
 
+if test "x$fuzzing" = "xyes"; then
+    AX_CHECK_COMPILE_FLAG([-fsanitize=fuzzer-no-link], [AM_CFLAGS="$AM_CFLAGS -fsanitize=fuzzer-no-link"])
+fi
+
+if test "x$address_sanitizer" = "xyes"; then
+    AX_CHECK_COMPILE_FLAG([-fsanitize=address], [AM_CFLAGS="$AM_CFLAGS -fsanitize=address"])
+    AX_CHECK_LINK_FLAG([-fsanitize=address], [LDFLAGS="$LDFLAGS -fsanitize=address"])
+fi
+
+if test "x$ub_sanitizer" = "xyes"; then
+    AX_CHECK_COMPILE_FLAG([-fsanitize=undefined], [AM_CFLAGS="$AM_CFLAGS -fsanitize=undefined"])
+    AX_CHECK_LINK_FLAG([-fsanitize=undefined], [LDFLAGS="$LDFLAGS -fsanitize=undefined"])
+    # ubsan complains about unaligned reads/writes even though they are legal
+    # on x86 archs. Force alignment adjustment to avoid false positives.
+    AX_CHECK_COMPILE_FLAG([-DAVOID_UNALIGNED_ACCESS=1], [AM_CFLAGS="$AM_CFLAGS -DAVOID_UNALIGNED_ACCESS=1"])
+fi
+
 # -flax-vector-conversions is needed for our arm assembly
 AX_CHECK_COMPILE_FLAG([-flax-vector-conversions], [AM_CFLAGS="$AM_CFLAGS -flax-vector-conversions"])
 AX_CHECK_COMPILE_FLAG([-fno-strict-aliasing], [NOALIAS_CFLAGS="-fno-strict-aliasing"])
@@ -209,6 +236,8 @@ AM_CONDITIONAL([EXPORT_ALL], [test "x$export_all" = "xyes"])
 
 if test "x$export_all" != "xyes"; then
     AX_CHECK_COMPILE_FLAG([-fvisibility=hidden], [AM_CFLAGS="$AM_CFLAGS -fvisibility=hidden"])
+else
+    AX_CHECK_COMPILE_FLAG([-DWALLY_EXPORT_ALL=1], [AM_CFLAGS="$AM_CFLAGS -DWALLY_EXPORT_ALL=1"])
 fi
 
 # Assume we have no unaligned access if cross-compiling
@@ -271,6 +300,9 @@ AC_ARG_WITH([system-secp256k1],
 AM_CONDITIONAL([LINK_SYSTEM_SECP256K1], [test "x$with_system_secp256k1" != xno])
 AM_COND_IF([LINK_SYSTEM_SECP256K1], [
     dnl Use the secp installed system-wide (after checking it for suitability)
+    if test "x$minimal" = "xyes"; then
+        AC_MSG_ERROR([Minimal mode cannot be used with --with-system-secp256k1])
+    fi
     saved_LIBS=$LIBS
     m4_ifdef([PKG_CHECK_MODULES],
         [PKG_CHECK_MODULES([libsecp256k1], [$with_system_secp256k1])],
@@ -313,8 +345,8 @@ AC_ARG_ENABLE(python-manylinux,
     [python_manylinux=$enableval], [python_manylinux=no])
 AM_CONDITIONAL([PYTHON_MANYLINUX], [test "x$python_manylinux" = "xyes"])
 
-AX_PYTHON_DEVEL([>= '2.7.0'])
-AM_CONDITIONAL([HAVE_PYTHON], [test "$PYTHON" != ""])
+AX_PYTHON_DEVEL([>= '3.9.0'], [true])
+AM_CONDITIONAL([HAVE_PYTHON], [test "x$ax_python_devel_found" = "xyes"])
 
 
 AC_ARG_ENABLE(wasm-interface,
@@ -392,7 +424,13 @@ AM_CONDITIONAL([HAVE_JAVAC], [test "x$JAVAC" != "x"])
 AM_CONDITIONAL([RUN_JAVA_TESTS],
     dnl Only run tests if we have java-swig, compiler and interpreter
     [test "x$tests" = xyes -a "x$swig_java" = xyes -a -n "$JAVAC" -a -n "$JAVA"])
-JAVAC_TARGET=1.8
+JAVAC_TARGET=8
+if test "x$JAVAC" != "x"; then
+    # Use source version 17 if supported
+    TMP_OUTPUT=$($JAVAC --source 17 --help)
+    AS_IF([test $? -eq 0], [JAVAC_TARGET=17],
+          [AC_MSG_NOTICE([Java source level set to fallback (8)])])
+fi
 AC_SUBST([JAVAC_TARGET])
 
 AC_SUBST([AM_CFLAGS])
@@ -416,6 +454,10 @@ AC_CONFIG_FILES([
  src/Makefile
  src/wallycore.pc
 ])
+
+if test "x$fuzzing" = "xyes"; then
+    AC_CONFIG_FILES([fuzz/Makefile])
+fi
 
 secp_asm="--with-asm=auto"
 if test "x$asm" = "xno"; then

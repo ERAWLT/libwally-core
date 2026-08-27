@@ -155,34 +155,32 @@ static const struct wally_tx_output *utxo_from_input(const struct wally_psbt *ps
     return NULL;
 }
 
-/* Try to determine if a PSBT input is taproot.
- * TODO: We could verify that the script and field checks are in sync
- * here, i.e. that an input with taproot fields has a taproot script,
- * and return an error otherwise.
- */
-static bool is_taproot_input(const struct wally_psbt *psbt,
-                             const struct wally_psbt_input *inp)
+struct wally_psbt_input *psbt_get_input_signature_type(const struct wally_psbt *psbt,
+                                                       size_t index, uint32_t *value_out)
 {
-    if (!inp)
-        return false;
-    else {
-        const struct wally_tx_output *utxo = utxo_from_input(psbt, inp);
-        if (utxo) {
-            /* Determine from the scriptpubkey if possible */
-            size_t script_type;
-            int ret = wally_scriptpubkey_get_type(utxo->script, utxo->script_len,
-                                                  &script_type);
-            if (ret == WALLY_OK)
-                return script_type == WALLY_SCRIPT_TYPE_P2TR;
-        }
-        /* No usable UTXO/script for this input, check for taproot fields */
-        return inp->taproot_leaf_hashes.num_items ||
-               inp->taproot_leaf_scripts.num_items ||
-               inp->taproot_leaf_signatures.num_items ||
-               wally_map_get_integer(&inp->psbt_fields, PSBT_IN_TAP_INTERNAL_KEY) ||
-               wally_map_get_integer(&inp->psbt_fields, PSBT_IN_TAP_MERKLE_ROOT) ||
-               wally_map_get_integer(&inp->psbt_fields, PSBT_IN_TAP_KEY_SIG);
+    struct wally_psbt_input *inp = psbt_get_input(psbt, index);
+    const struct wally_tx_output *utxo = utxo_from_input(psbt, inp);
+
+    if (value_out)
+        *value_out = 0;
+    if (!utxo || !value_out)
+        return NULL;
+
+    if (scriptpubkey_is_p2tr(utxo->script, utxo->script_len)) {
+        *value_out = WALLY_SIGTYPE_SW_V1;
+        return inp;
     }
+
+    /* Otherwise, follow core and use whether a witness utxo is present */
+    *value_out = inp->witness_utxo ? WALLY_SIGTYPE_SW_V0 : WALLY_SIGTYPE_PRE_SW;
+    return inp;
+}
+
+int wally_psbt_get_input_signature_type(const struct wally_psbt *psbt,
+                                        size_t index, uint32_t *value_out)
+{
+    struct wally_psbt_input *inp = psbt_get_input_signature_type(psbt, index, value_out);
+    return inp ? WALLY_OK : WALLY_EINVAL;
 }
 
 /* Set a struct member on a parent struct */
@@ -870,6 +868,15 @@ static int psbt_input_free(struct wally_psbt_input *input, bool free_parent)
     return WALLY_OK;
 }
 
+static void psbt_inputs_free(struct wally_psbt_input *inputs, size_t num_inputs)
+{
+    if (inputs) {
+        for (size_t i = 0; i < num_inputs; ++i)
+            psbt_input_free(&inputs[i], false);
+        wally_free(inputs);
+    }
+}
+
 MAP_INNER_FIELD(output, redeem_script, PSBT_OUT_REDEEM_SCRIPT, psbt_fields)
 MAP_INNER_FIELD(output, witness_script, PSBT_OUT_WITNESS_SCRIPT, psbt_fields)
 MAP_INNER_FIELD(output, taproot_internal_key, PSBT_OUT_TAP_INTERNAL_KEY, psbt_fields)
@@ -1151,6 +1158,15 @@ static int psbt_output_free(struct wally_psbt_output *output, bool free_parent)
     return WALLY_OK;
 }
 
+static void psbt_outputs_free(struct wally_psbt_output *outputs, size_t num_outputs)
+{
+    if (outputs) {
+        for (size_t i = 0; i < num_outputs; ++i)
+            psbt_output_free(&outputs[i], false);
+        wally_free(outputs);
+    }
+}
+
 static int psbt_init(uint32_t version, size_t num_inputs, size_t num_outputs,
                      size_t num_unknowns, uint32_t flags,
                      size_t max_num_inputs, size_t max_num_outputs,
@@ -1198,7 +1214,7 @@ static int psbt_init(uint32_t version, size_t num_inputs, size_t num_outputs,
         wally_free(psbt_out->inputs);
         wally_free(psbt_out->outputs);
         wally_map_clear(&psbt_out->unknowns);
-        wally_clear(psbt_out, sizeof(psbt_out));
+        wally_clear(psbt_out, sizeof(*psbt_out));
         return ret != WALLY_OK ? ret : WALLY_ENOMEM;
     }
 
@@ -1293,17 +1309,11 @@ static void psbt_claim_allocated_inputs(struct wally_psbt *psbt, size_t num_inpu
 
 int wally_psbt_free(struct wally_psbt *psbt)
 {
-    size_t i;
     if (psbt) {
         wally_tx_free(psbt->tx);
-        for (i = 0; i < psbt->num_inputs; ++i)
-            psbt_input_free(&psbt->inputs[i], false);
+        psbt_inputs_free(psbt->inputs, psbt->num_inputs);
+        psbt_outputs_free(psbt->outputs, psbt->num_outputs);
 
-        wally_free(psbt->inputs);
-        for (i = 0; i < psbt->num_outputs; ++i)
-            psbt_output_free(&psbt->outputs[i], false);
-
-        wally_free(psbt->outputs);
         wally_map_clear(&psbt->unknowns);
         wally_map_clear(&psbt->global_xpubs);
 #ifdef BUILD_ELEMENTS
@@ -1593,31 +1603,31 @@ static int psbt_set_global_tx(struct wally_psbt *psbt, struct wally_tx *tx, bool
 
     if (psbt->inputs_allocation_len < tx->num_inputs) {
         new_inputs = wally_malloc(tx->num_inputs * sizeof(struct wally_psbt_input));
-        for (i = 0; i < tx->num_inputs; ++i)
+        for (i = 0; new_inputs && i < tx->num_inputs; ++i)
             psbt_input_init(&new_inputs[i]);
     }
 
     if (psbt->outputs_allocation_len < tx->num_outputs) {
         new_outputs = wally_malloc(tx->num_outputs * sizeof(struct wally_psbt_output));
-        for (i = 0; i < tx->num_outputs; ++i)
+        for (i = 0; new_outputs && i < tx->num_outputs; ++i)
             psbt_output_init(&new_outputs[i]);
     }
 
     if ((psbt->inputs_allocation_len < tx->num_inputs && !new_inputs) ||
         (psbt->outputs_allocation_len < tx->num_outputs && !new_outputs)) {
-        wally_free(new_inputs);
-        wally_free(new_outputs);
+        psbt_inputs_free(new_inputs, tx->num_inputs);
+        psbt_outputs_free(new_outputs, tx->num_outputs);
         wally_tx_free(new_tx);
         return WALLY_ENOMEM;
     }
 
     if (new_inputs) {
-        wally_free(psbt->inputs);
+        psbt_inputs_free(psbt->inputs, psbt->num_inputs);
         psbt->inputs = new_inputs;
         psbt->inputs_allocation_len = tx->num_inputs;
     }
     if (new_outputs) {
-        wally_free(psbt->outputs);
+        psbt_outputs_free(psbt->outputs, psbt->num_outputs);
         psbt->outputs = new_outputs;
         psbt->outputs_allocation_len = tx->num_outputs;
     }
@@ -2219,22 +2229,15 @@ static int pull_taproot_leaf_signature(const unsigned char **cursor, size_t *max
     return map_add(leaf_sigs, xonly_hash, 64u, val, val_len, false, false);
 }
 
-static bool is_valid_control_block_len(size_t ctrl_len)
-{
-    return ctrl_len >= 33u && ctrl_len <= 33u + 128u * 32u &&
-           ((ctrl_len - 33u) % 32u) == 0;
-}
-
 static int pull_taproot_leaf_script(const unsigned char **cursor, size_t *max,
                                     const unsigned char **key, size_t *key_len,
                                     struct wally_map *leaf_scripts)
 {
-    /* TODO: use taproot constants here */
     const unsigned char *ctrl, *val;
     size_t ctrl_len = *key_len, val_len;
 
     ctrl = pull_skip(key, key_len, ctrl_len);
-    if (!ctrl || !is_valid_control_block_len(ctrl_len))
+    if (wally_bip341_control_block_verify(ctrl, ctrl_len) != WALLY_OK)
         return WALLY_EINVAL;
     subfield_nomore_end(cursor, max, *key, *key_len);
 
@@ -2989,7 +2992,8 @@ static int push_taproot_leaf_scripts(unsigned char **cursor, size_t *max, size_t
     for (i = 0; i < leaf_scripts->num_items; ++i) {
         const struct wally_map_item *item = leaf_scripts->items + i;
 
-        if (!is_valid_control_block_len(item->key_len) || !item->value_len)
+        if (wally_bip341_control_block_verify(item->key, item->key_len) != WALLY_OK ||
+            !item->value_len)
             return WALLY_EINVAL;
 
         push_key(cursor, max, ft, false, item->key, item->key_len);
@@ -3963,7 +3967,7 @@ static int psbt_build_input(const struct wally_psbt_input *src,
         BUILD_ITEM(inflation_keys_rangeproof, PSET_IN_ISSUANCE_INFLATION_KEYS_RANGEPROOF);
         struct wally_map_item issuance_amount_item = { NULL, 0, issuance_amount, sizeof(issuance_amount) };
         struct wally_map_item inflation_keys_item = { NULL, 0, inflation_keys, sizeof(inflation_keys) };
-        int src_index = src->index;
+        uint32_t src_index = src->index;
 
         if (src->issuance_amount || src->inflation_keys || issuance_amount_commitment || inflation_keys_commitment)
             src_index |= WALLY_TX_ISSUANCE_FLAG;
@@ -4554,12 +4558,13 @@ static int get_signing_data(const struct wally_psbt *psbt,
         if (utxo) {
             /* Add items to maps without allocating/copying */
             append_signing_data(scripts, i, utxo->script, utxo->script_len);
-            if (assets) {
 #ifdef BUILD_ELEMENTS
+            if (assets) {
                 append_signing_data(assets, i, utxo->asset, utxo->asset_len);
                 append_signing_data(values, i, utxo->value, utxo->value_len);
+            } else
 #endif
-            } else {
+            {
                 append_signing_data(values, i, (unsigned char*)&utxo->satoshi,
                                     sizeof(utxo->satoshi));
             }
@@ -4581,12 +4586,10 @@ int wally_psbt_get_input_signature_hash(struct wally_psbt *psbt, size_t index,
                                         unsigned char *bytes_out, size_t len)
 {
     struct wally_map scripts, assets, values, *assets_p;
-    const struct wally_psbt_input *inp = psbt_get_input(psbt, index);
     size_t is_pset;
     uint32_t sighash, sighash_type;
-    const bool is_taproot = is_taproot_input(psbt, inp);
-    /* FIXME: Determine segwitness in a smarter way (e.g. prevout script */
-    const bool is_segwit = inp && inp->witness_utxo != NULL;
+    const struct wally_psbt_input *inp = psbt_get_input_signature_type(psbt, index, &sighash_type);
+    const bool is_taproot = sighash_type == WALLY_SIGTYPE_SW_V1;
     int ret;
 
     if (!tx || !inp || flags)
@@ -4610,29 +4613,21 @@ int wally_psbt_get_input_signature_hash(struct wally_psbt *psbt, size_t index,
         /* FIXME: Support script path spends */
         script = NULL;
         script_len = 0;
-        sighash_type = WALLY_SIGTYPE_SW_V1;
-    } else if (is_segwit)
-        sighash_type = WALLY_SIGTYPE_SW_V0;
-    else
-        sighash_type = WALLY_SIGTYPE_PRE_SW;
+    }
 
     ret = get_signing_data(psbt, &scripts, assets_p, &values);
-    if (ret == WALLY_OK) {
-        size_t blockhash_len = SHA256_LEN;
-#ifdef BUILD_ELEMENTS
-        unsigned char* blockhash = psbt->genesis_blockhash;
-        blockhash_len = sizeof(psbt->genesis_blockhash);
-#else
-        unsigned char blockhash[SHA256_LEN] = {0};
-#endif
+    if (ret == WALLY_OK)
         ret = wally_tx_get_input_signature_hash(tx, index,
                 &scripts, assets_p, &values,
                 script, script_len,
                 0, WALLY_NO_CODESEPARATOR, NULL, 0,
-                blockhash, blockhash_len,
+#ifdef BUILD_ELEMENTS
+                psbt->genesis_blockhash, sizeof(psbt->genesis_blockhash),
+#else
+                NULL, 0,
+#endif
                 sighash, sighash_type,
                 psbt->signing_cache, bytes_out, len);
-    }
 
     wally_free(scripts.items); /* No need to clear the value pointers */
     wally_free(values.items);
@@ -4650,9 +4645,9 @@ int wally_psbt_sign_input_bip32(struct wally_psbt *psbt,
     unsigned char sig[EC_SIGNATURE_LEN + 1], der[EC_SIGNATURE_DER_MAX_LEN + 1];
     unsigned char signing_key[EC_PRIVATE_KEY_LEN];
     size_t sig_len = EC_SIGNATURE_LEN, der_len, pubkey_idx;
-    uint32_t sighash;
-    struct wally_psbt_input *inp = psbt_get_input(psbt, index);
-    const bool is_taproot = is_taproot_input(psbt, inp);
+    uint32_t sighash, sighash_type;
+    struct wally_psbt_input *inp = psbt_get_input_signature_type(psbt, index, &sighash_type);
+    const bool is_taproot = sighash_type == WALLY_SIGTYPE_SW_V1;
     int ret;
 
     if (!inp || !hdkey || hdkey->priv_key[0] != BIP32_FLAG_KEY_PRIVATE ||
@@ -4660,19 +4655,14 @@ int wally_psbt_sign_input_bip32(struct wally_psbt *psbt,
         return WALLY_EINVAL;
 
     /* Find the public key this signature is for */
-    ret = wally_map_find_bip32_public_key_from(&inp->keypaths, subindex,
-                                               hdkey, &pubkey_idx);
-    if (ret != WALLY_OK || !pubkey_idx) {
-        /* Try again with the taproot public key */
+    if (is_taproot)
         ret = wally_map_find_bip32_public_key_from(&inp->taproot_leaf_hashes,
                                                    subindex, hdkey,
                                                    &pubkey_idx);
-        if (ret == WALLY_OK && pubkey_idx && !is_taproot)
-            return WALLY_EINVAL; /* Must be tr if we have a tr key */
-    } else if (ret == WALLY_OK && pubkey_idx && is_taproot) {
-        return WALLY_EINVAL; /* Must not be tr if we have a non-tr key */
-    }
-
+    else
+        ret = wally_map_find_bip32_public_key_from(&inp->keypaths,
+                                                   subindex, hdkey,
+                                                   &pubkey_idx);
     if (ret != WALLY_OK || !pubkey_idx)
         return WALLY_EINVAL; /* Signing pubkey key not found */
 

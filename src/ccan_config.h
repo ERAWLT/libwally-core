@@ -32,11 +32,14 @@
 #define HAVE_BSWAP_64 0
 #endif
 
-#if defined(HAVE_UNALIGNED_ACCESS) && defined(__arm__)
-/* arm unaligned access is incomplete, in that e.g. byte swap instructions
- * can fault on unaligned addresses where a normal load/store would be fine.
- * Since the compiler can optimise some of our accesses into operations like
- * byte swaps, treat this platform as though it doesn't have unaligned access.
+#if defined(AVOID_UNALIGNED_ACCESS) || (defined(HAVE_UNALIGNED_ACCESS) && defined(__arm__))
+/* Disable unaligned access when:
+ * 1) Explicitly asked to via AVOID_UNALIGNED_ACCESS (e.g. for ubsan builds)
+ * 2) For arm builds where unaligned access is incomplete, in that e.g. byte
+ * swap instructions can fault on unaligned addresses where a normal load/store
+ * would be fine. Since the compiler can optimise some of our accesses into
+ * operations like byte swaps, treat this platform as though it doesn't have
+ * unaligned access.
  */
 #undef HAVE_UNALIGNED_ACCESS
 #define HAVE_UNALIGNED_ACCESS 0
@@ -56,7 +59,11 @@
 #define CCAN_CRYPTO_SHA512_USE_MBEDTLS 1
 #endif
 
+#if !defined(WALLY_EXPORT_ALL) && !defined(_WIN32)
+void __attribute__ ((visibility ("hidden"))) wally_clear(void *p, size_t len);
+#else
 void wally_clear(void *p, size_t len);
+#endif
 
 #define CCAN_CLEAR_MEMORY(p, len) wally_clear(p, len)
 

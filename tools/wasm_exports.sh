@@ -83,6 +83,7 @@ EXPORTED_FUNCTIONS="['_malloc','_free','_bip32_key_free' \
 ,'_wally_bip32_key_to_addr_segwit' \
 ,'_wally_bip32_key_to_address' \
 ,'_wally_bip340_tagged_hash' \
+,'_wally_bip341_control_block_verify' \
 ,'_wally_bzero' \
 ,'_wally_cleanup' \
 ,'_wally_descriptor_canonicalize' \
@@ -113,6 +114,7 @@ EXPORTED_FUNCTIONS="['_malloc','_free','_bip32_key_free' \
 ,'_wally_ec_public_key_decompress' \
 ,'_wally_ec_public_key_from_private_key' \
 ,'_wally_ec_public_key_negate' \
+,'_wally_ec_public_key_tweak' \
 ,'_wally_ec_public_key_verify' \
 ,'_wally_ec_scalar_add' \
 ,'_wally_ec_scalar_multiply' \
@@ -246,6 +248,7 @@ EXPORTED_FUNCTIONS="['_malloc','_free','_bip32_key_free' \
 ,'_wally_psbt_get_input_signature' \
 ,'_wally_psbt_get_input_signature_hash' \
 ,'_wally_psbt_get_input_signature_len' \
+,'_wally_psbt_get_input_signature_type' \
 ,'_wally_psbt_get_input_signatures_size' \
 ,'_wally_psbt_get_input_signing_script' \
 ,'_wally_psbt_get_input_signing_script_len' \
@@ -509,6 +512,7 @@ if [ -z "$DISABLE_ELEMENTS" ]; then
 ,'_wally_asset_blinding_key_to_abf' \
 ,'_wally_asset_blinding_key_to_abf_vbf' \
 ,'_wally_asset_blinding_key_to_ec_private_key' \
+,'_wally_asset_blinding_key_to_ec_public_key' \
 ,'_wally_asset_blinding_key_to_vbf' \
 ,'_wally_asset_final_vbf' \
 ,'_wally_asset_generator_from_bytes' \
@@ -536,6 +540,9 @@ if [ -z "$DISABLE_ELEMENTS" ]; then
 ,'_wally_elements_pegin_contract_script_from_bytes' \
 ,'_wally_elements_pegout_script_from_bytes' \
 ,'_wally_elements_pegout_script_size' \
+,'_wally_elip150_private_key_to_ec_private_key' \
+,'_wally_elip150_private_key_to_ec_public_key' \
+,'_wally_elip150_public_key_to_ec_public_key' \
 ,'_wally_explicit_rangeproof' \
 ,'_wally_explicit_rangeproof_verify' \
 ,'_wally_explicit_surjectionproof' \

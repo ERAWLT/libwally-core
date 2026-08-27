@@ -512,6 +512,12 @@ inline int bip340_tagged_hash(const BYTES& bytes, const TAG& tag, BYTES_OUT& byt
 }
 
 template <class BYTES>
+inline bool bip341_control_block_verify(const BYTES& bytes) {
+    int ret = ::wally_bip341_control_block_verify(bytes.data(), bytes.size());
+    return ret == WALLY_OK;
+}
+
+template <class BYTES>
 inline int bzero(BYTES& bytes) {
     int ret = ::wally_bzero(bytes.data(), bytes.size());
     return detail::check_ret(__FUNCTION__, ret);
@@ -689,6 +695,12 @@ inline int ec_public_key_negate(const PUB_KEY& pub_key, BYTES_OUT& bytes_out) {
     return detail::check_ret(__FUNCTION__, ret);
 }
 
+template <class PUB_KEY, class TWEAK, class BYTES_OUT>
+inline int ec_public_key_tweak(const PUB_KEY& pub_key, const TWEAK& tweak, BYTES_OUT& bytes_out) {
+    int ret = ::wally_ec_public_key_tweak(pub_key.data(), pub_key.size(), tweak.data(), tweak.size(), bytes_out.data(), bytes_out.size());
+    return detail::check_ret(__FUNCTION__, ret);
+}
+
 template <class PUB_KEY>
 inline bool ec_public_key_verify(const PUB_KEY& pub_key) {
     int ret = ::wally_ec_public_key_verify(pub_key.data(), pub_key.size());
@@ -814,8 +826,8 @@ inline int free_string(char* str) {
     return detail::check_ret(__FUNCTION__, ret);
 }
 
-inline int get_build_version(uint32_t* value) {
-    int ret = ::wally_get_build_version(value);
+inline int get_build_version(uint32_t* value_out) {
+    int ret = ::wally_get_build_version(value_out);
     return detail::check_ret(__FUNCTION__, ret);
 }
 
@@ -2268,6 +2280,12 @@ inline int asset_blinding_key_to_ec_private_key(const BYTES& bytes, const SCRIPT
     return detail::check_ret(__FUNCTION__, ret);
 }
 
+template <class BYTES, class SCRIPT, class BYTES_OUT>
+inline int asset_blinding_key_to_ec_public_key(const BYTES& bytes, const SCRIPT& script, BYTES_OUT& bytes_out) {
+    int ret = ::wally_asset_blinding_key_to_ec_public_key(bytes.data(), bytes.size(), script.data(), script.size(), bytes_out.data(), bytes_out.size());
+    return detail::check_ret(__FUNCTION__, ret);
+}
+
 template <class BYTES, class HASH_PREVOUTS, class BYTES_OUT>
 inline int asset_blinding_key_to_vbf(const BYTES& bytes, const HASH_PREVOUTS& hash_prevouts, uint32_t output_index, BYTES_OUT& bytes_out) {
     int ret = ::wally_asset_blinding_key_to_vbf(bytes.data(), bytes.size(), hash_prevouts.data(), hash_prevouts.size(), output_index, bytes_out.data(), bytes_out.size());
@@ -2423,6 +2441,24 @@ inline int elements_pegout_script_from_bytes(const GENESIS_BLOCKHASH& genesis_bl
 
 inline int elements_pegout_script_size(size_t genesis_blockhash_len, size_t mainchain_script_len, size_t sub_pubkey_len, size_t whitelistproof_len, size_t* written) {
     int ret = ::wally_elements_pegout_script_size(genesis_blockhash_len, mainchain_script_len, sub_pubkey_len, whitelistproof_len, written);
+    return detail::check_ret(__FUNCTION__, ret);
+}
+
+template <class BYTES, class SCRIPT, class BYTES_OUT>
+inline int elip150_private_key_to_ec_private_key(const BYTES& bytes, const SCRIPT& script, BYTES_OUT& bytes_out) {
+    int ret = ::wally_elip150_private_key_to_ec_private_key(bytes.data(), bytes.size(), script.data(), script.size(), bytes_out.data(), bytes_out.size());
+    return detail::check_ret(__FUNCTION__, ret);
+}
+
+template <class BYTES, class SCRIPT, class BYTES_OUT>
+inline int elip150_private_key_to_ec_public_key(const BYTES& bytes, const SCRIPT& script, BYTES_OUT& bytes_out) {
+    int ret = ::wally_elip150_private_key_to_ec_public_key(bytes.data(), bytes.size(), script.data(), script.size(), bytes_out.data(), bytes_out.size());
+    return detail::check_ret(__FUNCTION__, ret);
+}
+
+template <class BYTES, class SCRIPT, class BYTES_OUT>
+inline int elip150_public_key_to_ec_public_key(const BYTES& bytes, const SCRIPT& script, BYTES_OUT& bytes_out) {
+    int ret = ::wally_elip150_public_key_to_ec_public_key(bytes.data(), bytes.size(), script.data(), script.size(), bytes_out.data(), bytes_out.size());
     return detail::check_ret(__FUNCTION__, ret);
 }
 

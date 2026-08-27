@@ -314,6 +314,7 @@ static jobjectArray create_jstringArray(JNIEnv *jenv, char **p, size_t len) {
 %apply(char *STRING, size_t LENGTH) { (const unsigned char* tap_sig, size_t tap_sig_len) };
 %apply(char *STRING, size_t LENGTH) { (const unsigned char* tapleaf_hashes, size_t tapleaf_hashes_len) };
 %apply(char *STRING, size_t LENGTH) { (const unsigned char* tapleaf_script, size_t tapleaf_script_len) };
+%apply(char *STRING, size_t LENGTH) { (const unsigned char* tweak, size_t tweak_len) };
 %apply(char *STRING, size_t LENGTH) { (const unsigned char* txhash, size_t txhash_len) };
 %apply(char *STRING, size_t LENGTH) { (const unsigned char* txhashes, size_t txhashes_len) };
 %apply(char *STRING, size_t LENGTH) { (const unsigned char* txout_proof, size_t txout_proof_len) };
@@ -392,9 +393,13 @@ static jobjectArray create_jstringArray(JNIEnv *jenv, char **p, size_t len) {
 %typemap(jtype) const struct NAME * "Object"
 %typemap(jni) const struct NAME * "jobject"
 %typemap (in) struct NAME * {
-    $1 = (struct NAME *)get_obj_or_throw(jenv, $input, ID, "NAME");
-    if (!$1)
-        return $null;
+    if (strcmp("NAME", "wally_map") == 0)
+        $1 = (struct NAME *)get_obj(jenv, $input, ID);
+    else {
+        $1 = (struct NAME *)get_obj_or_throw(jenv, $input, ID, "NAME");
+        if (!$1)
+            return $null;
+    }
 }
 %typemap(jtype) struct NAME * "Object"
 %typemap(jni) struct NAME * "jobject"
@@ -548,6 +553,7 @@ static jobjectArray create_jstringArray(JNIEnv *jenv, char **p, size_t len) {
 %returns_array_(wally_asset_blinding_key_to_abf_vbf, 6, 7, WALLY_ABF_VBF_LEN);
 %returns_array_(wally_asset_blinding_key_to_vbf, 6, 7, BLINDING_FACTOR_LEN);
 %returns_array_(wally_asset_blinding_key_to_ec_private_key, 5, 6, EC_PRIVATE_KEY_LEN);
+%returns_array_(wally_asset_blinding_key_to_ec_public_key, 5, 6, EC_PUBLIC_KEY_LEN);
 %returns_array_(wally_asset_value_commitment, 6, 7, ASSET_COMMITMENT_LEN);
 %returns_string(wally_base58_from_bytes);
 %returns_size_t(wally_base58_to_bytes);
@@ -562,6 +568,7 @@ static jobjectArray create_jstringArray(JNIEnv *jenv, char **p, size_t len) {
 %returns_string(wally_bip32_key_to_address);
 %returns_string(wally_bip32_key_to_addr_segwit);
 %returns_array_(wally_bip340_tagged_hash, 4, 5, SHA256_LEN);
+%returns_void__(wally_bip341_control_block_verify)
 %returns_size_t(wally_coinselect_assets);
 %returns_string(wally_confidential_addr_to_addr);
 %returns_array_(wally_confidential_addr_to_ec_public_key, 3, 4, EC_PUBLIC_KEY_LEN);
@@ -594,10 +601,11 @@ static jobjectArray create_jstringArray(JNIEnv *jenv, char **p, size_t len) {
 %returns_array_(wally_ec_private_key_bip341_tweak, 6, 7, EC_PRIVATE_KEY_LEN);
 %returns_void__(wally_ec_private_key_verify);
 %returns_array_(wally_ec_public_key_bip341_tweak, 6, 7, EC_PUBLIC_KEY_LEN);
-%returns_void__(wally_ec_public_key_verify);
 %returns_array_(wally_ec_public_key_decompress, 3, 4, EC_PUBLIC_KEY_UNCOMPRESSED_LEN);
-%returns_array_(wally_ec_public_key_negate, 3, 4, EC_PUBLIC_KEY_LEN);
 %returns_array_(wally_ec_public_key_from_private_key, 3, 4, EC_PUBLIC_KEY_LEN);
+%returns_array_(wally_ec_public_key_negate, 3, 4, EC_PUBLIC_KEY_LEN);
+%returns_array_(wally_ec_public_key_tweak, 5, 6, EC_PUBLIC_KEY_LEN);
+%returns_void__(wally_ec_public_key_verify);
 %returns_size_t(wally_ec_sig_from_bytes_aux_len);
 %returns_size_t(wally_ec_sig_from_bytes_len);
 %returns_array_check_flag(wally_ec_sig_from_bytes_aux, 8, 9, jarg7, 10, EC_SIGNATURE_RECOVERABLE_LEN, EC_SIGNATURE_LEN);
@@ -614,6 +622,9 @@ static jobjectArray create_jstringArray(JNIEnv *jenv, char **p, size_t len) {
 %returns_void__(wally_ec_xonly_public_key_verify);
 %returns_array_(wally_ecdh, 5, 6, SHA256_LEN);
 %returns_array_(wally_ecdh_nonce_hash, 5, 6, SHA256_LEN);
+%returns_array_(wally_elip150_private_key_to_ec_private_key, 5, 6, EC_PUBLIC_KEY_LEN);
+%returns_array_(wally_elip150_private_key_to_ec_public_key, 5, 6, EC_PUBLIC_KEY_LEN);
+%returns_array_(wally_elip150_public_key_to_ec_public_key, 5, 6, EC_PUBLIC_KEY_LEN);
 %returns_size_t(wally_explicit_rangeproof);
 %returns_void__(wally_explicit_rangeproof_verify);
 %returns_array_(wally_explicit_surjectionproof, 7, 8, ASSET_EXPLICIT_SURJECTIONPROOF_LEN);
@@ -803,6 +814,7 @@ static jobjectArray create_jstringArray(JNIEnv *jenv, char **p, size_t len) {
 %returns_size_t(wally_psbt_get_input_required_locktime);
 %returns_size_t(wally_psbt_get_input_scriptcode);
 %returns_size_t(wally_psbt_get_input_scriptcode_len);
+%returns_size_t(wally_psbt_get_input_signature_type);
 %returns_size_t(wally_psbt_get_input_signing_script);
 %returns_size_t(wally_psbt_get_input_signing_script_len);
 %returns_size_t(wally_psbt_get_input_sequence);

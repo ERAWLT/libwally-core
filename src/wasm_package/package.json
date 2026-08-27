@@ -1,6 +1,6 @@
 {
   "name": "wallycore",
-  "version": "1.4.0",
+  "version": "1.5.6",
   "description": "JavaScript bindings for libwally",
   "main": "src/index.js",
   "type": "module",
@@ -18,7 +18,7 @@
   "devDependencies": {
     "buffer": "^6.0.3",
     "test": "^3.2.1",
-    "webpack": "^5.75.0",
+    "webpack": "^5.105.0",
     "webpack-cli": "^5.0.0"
   },
   "browser": {

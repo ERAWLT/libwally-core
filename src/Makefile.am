@@ -54,8 +54,6 @@ swig_python/swig_python_wrap.c : swig_python/swig.i swig_python/python_extra.py_
     cat swig_python/wallycore.py swig_python/python_extra.py_in > swig_python/wallycore/__init__.py && \
     rm swig_python/wallycore.py
 
-PYTHON_SWIGTEST = PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.libs:swig_python $(PYTHON)
-
 clean-swig-python:
 	$(AM_V_at)rm -f swig_python/swig_python_wrap.c swig_python/wallycore/__init__.py
 clean-local: clean-swig-python
@@ -114,7 +112,9 @@ SWIG_JAVA_TEST_DEPS = \
     $(sjs)/$(cbt)/test_mnemonic.class
 
 if BUILD_ELEMENTS
-SWIG_JAVA_TEST_DEPS += $(sjs)/$(cbt)/test_assets.class \
+SWIG_JAVA_TEST_DEPS += \
+    $(sjs)/$(cbt)/test_assets.class \
+    $(sjs)/$(cbt)/test_elements_tx.class \
     $(sjs)/$(cbt)/test_pegs.class
 endif
 
@@ -127,7 +127,8 @@ endif # RUN_JAVA_TESTS
 $(JAVA_CLASSES) &: $(JAVA_CLASSES:.class=.java)
 	$(AM_V_at)$(JAVAC) -implicit:none -source $(JAVAC_TARGET) -target $(JAVAC_TARGET) -sourcepath $(sjs) $^
 
-JAVA_TEST = @LDPATH_VAR@=.libs $(JAVA) -Djava.library.path=.libs -classpath $(sjs) com.blockstream.test.
+JAVA_TEST_OPT = --enable-native-access=ALL-UNNAMED
+JAVA_TEST = @LDPATH_VAR@=.libs $(JAVA) $(JAVA_TEST_OPT) -Djava.library.path=.libs -classpath $(sjs) com.blockstream.test.
 
 endif # HAVE_JAVAC
 
@@ -199,11 +200,11 @@ libwallycore_la_INCLUDES = \
 
 if SHARED_BUILD_ENABLED
 # Increment at every ABI change (whether breaking or non-breaking)
-LT_VER_CURRENT = 6
+LT_VER_CURRENT = 9
 # Increment at every release, but reset to 0 at every ABI change
-LT_VER_REVISION = 0
+LT_VER_REVISION = 1
 # Increment at every ABI change, but reset to 0 if breaking
-LT_VER_AGE = 0
+LT_VER_AGE = 3
 # The library filename will be "libwallycore.so.$((current-age)).$((age)).$((revision))",
 # and the soname will be "libwallycore.so.$((current-age))".
 # Do NOT try to make the library version-info follow the project release version number!
@@ -253,7 +254,7 @@ if USE_PTHREAD
 TESTS += test_clear
 noinst_PROGRAMS += test_clear
 test_clear_SOURCES = ctest/test_clear.c
-test_clear_CFLAGS = -I$(top_srcdir)/include $(PTHREAD_CFLAGS) $(AM_CFLAGS) $(NOOPT_CFLAGS) $(NOBUILTIN_CFLAGS)
+test_clear_CFLAGS = -I$(top_srcdir)/include -I$(top_srcdir) -I$(top_srcdir)/src/secp256k1/include $(PTHREAD_CFLAGS) $(AM_CFLAGS) $(NOOPT_CFLAGS) $(NOBUILTIN_CFLAGS)
 test_clear_LIBS = $(PTHREAD_LIBS)
 test_clear_LDADD = $(lib_LTLIBRARIES) @CTEST_EXTRA_STATIC@
 if PYTHON_MANYLINUX
@@ -295,8 +296,26 @@ test_elements_tx_LDADD += $(PYTHON_LIBS)
 endif
 endif
 
-check-local: check-libwallycore check-swig-python check-swig-java
+check-local: check-libwallycore check-swig-java check-swig-python
 	$(AM_V_at)! grep '^int ' $(top_srcdir)/include/*.h # Missing WALLY_CORE_API
+
+if RUN_JAVA_TESTS
+check-swig-java: $(SWIG_JAVA_TEST_DEPS) .libs/libwallycore.$(platform_dso_ext)
+	$(AM_V_at)! grep 'native int wally_' $(sjs)/$(cblw)/Wally.java # Unwrapped Java calls
+	$(AM_V_at)! grep 'native Object wally_' $(sjs)/$(cblw)/Wally.java # Unwrapped Java calls
+if BUILD_ELEMENTS
+	$(AM_V_at)$(JAVA_TEST)test_assets
+	$(AM_V_at)$(JAVA_TEST)test_elements_tx
+	$(AM_V_at)$(JAVA_TEST)test_pegs
+endif
+	$(AM_V_at)$(JAVA_TEST)test_bip32
+	$(AM_V_at)$(JAVA_TEST)test_descriptor
+	$(AM_V_at)$(JAVA_TEST)test_mnemonic
+	$(AM_V_at)$(JAVA_TEST)test_scripts
+	$(AM_V_at)$(JAVA_TEST)test_tx
+else # RUN_JAVA_TESTS
+check-swig-java: ;
+endif # RUN_JAVA_TESTS
 
 if SHARED_BUILD_ENABLED
 if RUN_PYTHON_TESTS
@@ -337,20 +356,24 @@ if BUILD_ELEMENTS
 endif
 
 if USE_SWIG_PYTHON
-check-swig-python: $(SWIG_PYTHON_TEST_DEPS)
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/aes.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/bip32.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/coinselection.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/descriptor.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/mnemonic.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/psbt.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/sha.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/signmessage.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/tx.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) pyexample/anti-exfil.py
+check-swig-python: check-libwallycore check-swig-java
+	$(AM_V_at)rm -rf $(top_builddir)/venv
+	$(AM_V_at)$(PYTHON) -m virtualenv $(top_builddir)/venv
+	$(AM_V_at)$(top_builddir)/venv/bin/python -m pip install $(top_srcdir)
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/aes.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/aes.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/bip32.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/coinselection.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/descriptor.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/mnemonic.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/psbt.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/sha.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/signmessage.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/tx.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python pyexample/anti-exfil.py
 if BUILD_ELEMENTS
-	$(AM_V_at)$(PYTHON_SWIGTEST) swig_python/contrib/elements_tx.py
-	$(AM_V_at)$(PYTHON_SWIGTEST) pyexample/liquid/receive-send.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python swig_python/contrib/elements_tx.py
+	$(AM_V_at)$(top_builddir)/venv/bin/python pyexample/liquid/receive-send.py
 endif
 else # USE_SWIG_PYTHON
 check-swig-python: ;
@@ -359,26 +382,8 @@ else # RUN_PYTHON_TESTS
 check-libwallycore: ;
 endif # RUN_PYTHON_TESTS
 
-if RUN_JAVA_TESTS
-check-swig-java: $(SWIG_JAVA_TEST_DEPS)
-	$(AM_V_at)! grep 'native int wally_' $(sjs)/$(cblw)/Wally.java # Unwrapped Java calls
-	$(AM_V_at)! grep 'native Object wally_' $(sjs)/$(cblw)/Wally.java # Unwrapped Java calls
-if BUILD_ELEMENTS
-	$(AM_V_at)$(JAVA_TEST)test_assets
-	$(AM_V_at)$(JAVA_TEST)test_pegs
-endif
-	$(AM_V_at)$(JAVA_TEST)test_bip32
-	$(AM_V_at)$(JAVA_TEST)test_descriptor
-	$(AM_V_at)$(JAVA_TEST)test_mnemonic
-	$(AM_V_at)$(JAVA_TEST)test_scripts
-	$(AM_V_at)$(JAVA_TEST)test_tx
-else # RUN_JAVA_TESTS
-check-swig-java: ;
-endif # RUN_JAVA_TESTS
-
 endif # SHARED_BUILD_ENABLED
-.PHONY: check-libwallycore check-swig-python check-swig-java clean-swig-python clean-swig-java
+.PHONY: check-libwallycore check-swig-java check-swig-python clean-swig-java clean-swig-python
 else # RUN_TESTS
-.PHONY: clean-swig-python clean-swig-java
+.PHONY: clean-swig-java clean-swig-python
 endif # RUN_TESTS
-

@@ -20,11 +20,11 @@ static secp256k1_context *global_ctx = NULL;
 /* Global extended error code. Not thread-safe unless caller-overridden */
 static int global_error = WALLY_OK;
 
-int wally_get_build_version(uint32_t *value)
+int wally_get_build_version(uint32_t *value_out)
 {
-    if (value)
-        *value = WALLY_BUILD_VER;
-    return value ? WALLY_OK : WALLY_EINVAL;
+    if (value_out)
+        *value_out = WALLY_BUILD_VER;
+    return value_out ? WALLY_OK : WALLY_EINVAL;
 }
 
 int pubkey_combine(secp256k1_pubkey *pubnonce, const secp256k1_pubkey *const *pubnonces, size_t n)
@@ -198,8 +198,6 @@ int wally_sha256(const unsigned char *bytes, size_t bytes_len,
 
 static void sha256_midstate(struct sha256_ctx *ctx, struct sha256 *res)
 {
-    size_t i;
-
 #ifdef CCAN_CRYPTO_SHA256_USE_MBEDTLS
 #ifndef CONFIG_MBEDTLS_HARDWARE_SHA
 #define SHA_CTX_STATE c.MBEDTLS_PRIVATE(state)
@@ -217,7 +215,7 @@ static void sha256_midstate(struct sha256_ctx *ctx, struct sha256 *res)
     /* HW: Already big endian */
     memcpy(res->u.u32, ctx->SHA_CTX_STATE, sizeof(ctx->SHA_CTX_STATE));
 #else
-    for (i = 0; i < NUM_ELEMS(ctx->SHA_CTX_STATE); i++)
+    for (size_t i = 0; i < NUM_ELEMS(ctx->SHA_CTX_STATE); i++)
         res->u.u32[i] = cpu_to_be32(ctx->SHA_CTX_STATE[i]);
 #endif
 
@@ -432,12 +430,34 @@ void wally_free(void *ptr)
     _ops.free_fn(ptr);
 }
 
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(_WIN32)
+/* On x86, optimized memcpy in libc can use SSE/AVX registers,
+ * leaving copied data in registers of up to 512 bits in size.
+ * In shared library builds if a call though the PLT is made before
+ * something else overwites these registers, they are spilled to the
+ * stack and not later cleared.
+ * Use an unoptimized, byte-by-byte impl to prevent this (we only
+ * need this for secret/potentially secret data which is usually small).
+ */
+void wally_memcpy(void *dest, const void *src, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        ((unsigned char*)dest)[i] = ((const unsigned char*)src)[i];
+    }
+}
+#else
+void wally_memcpy(void *dest, const void *src, size_t n)
+{
+    memcpy(dest, src, n);
+}
+#endif
+
 char *wally_strdup_n(const char *str, size_t str_len)
 {
     char *new_str = (char *)wally_malloc(str_len + 1);
     if (new_str) {
         if (str_len) {
-            memcpy(new_str, str, str_len);
+            wally_memcpy(new_str, str, str_len);
         }
         new_str[str_len] = '\0';
     }
@@ -595,7 +615,7 @@ bool clone_data(void **dst, const void *src, size_t len)
     }
     *dst = wally_malloc(len);
     if (*dst)
-        memcpy(*dst, src, len);
+        wally_memcpy(*dst, src, len);
     return *dst != NULL;
 }
 
@@ -630,7 +650,7 @@ void *array_realloc(const void *src, size_t old_n, size_t new_n, size_t size)
     if (!p)
         return NULL;
     if (src)
-        memcpy(p, src, old_n * size);
+        wally_memcpy(p, src, old_n * size);
     wally_clear(p + old_n * size, (new_n - old_n) * size);
     return p;
 }

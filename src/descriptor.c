@@ -9,6 +9,9 @@
 #include <include/wally_descriptor.h>
 #include <include/wally_map.h>
 #include <include/wally_script.h>
+#ifdef BUILD_ELEMENTS
+#include <include/wally_elements.h>
+#endif
 
 #include <limits.h>
 #include <stdbool.h>
@@ -89,6 +92,9 @@
 #define KIND_DESCRIPTOR_RAW      (0x00050000 | KIND_DESCRIPTOR)
 #define KIND_DESCRIPTOR_RAW_TR   (0x00100000 | KIND_DESCRIPTOR)
 #define KIND_DESCRIPTOR_TR       (0x00200000 | KIND_DESCRIPTOR)
+#define KIND_DESCRIPTOR_CT       (0x00300000 | KIND_DESCRIPTOR)
+#define KIND_DESCRIPTOR_SLIP77   (0x00400000 | KIND_DESCRIPTOR)
+#define KIND_DESCRIPTOR_ELIP151  (0x00500000 | KIND_DESCRIPTOR)
 
 /* miniscript */
 #define KIND_MINISCRIPT_PK        (0x00000100 | KIND_MINISCRIPT)
@@ -117,7 +123,9 @@ struct addr_ver_t {
     const unsigned char version_p2pkh;
     const unsigned char version_p2sh;
     const unsigned char version_wif;
-    const char family[8];
+    const unsigned char elements_prefix;
+    const char bech32[5];  /* bech32 prefix */
+    const char blech32[4]; /* blech32 prefix */
 };
 
 static const struct addr_ver_t g_address_versions[] = {
@@ -126,42 +134,54 @@ static const struct addr_ver_t g_address_versions[] = {
         WALLY_ADDRESS_VERSION_P2PKH_MAINNET,
         WALLY_ADDRESS_VERSION_P2SH_MAINNET,
         WALLY_ADDRESS_VERSION_WIF_MAINNET,
-        { 'b', 'c', '\0', '\0', '\0', '\0', '\0', '\0' }
+        0,
+        { 'b', 'c', '\0', '\0', '\0' },
+        { '\0', '\0', '\0', '\0' }
     },
     {
         WALLY_NETWORK_BITCOIN_TESTNET,
         WALLY_ADDRESS_VERSION_P2PKH_TESTNET,
         WALLY_ADDRESS_VERSION_P2SH_TESTNET,
         WALLY_ADDRESS_VERSION_WIF_TESTNET,
-        { 't', 'b', '\0', '\0', '\0', '\0', '\0', '\0' }
+        0,
+        { 't', 'b', '\0', '\0', '\0' },
+        { '\0', '\0', '\0', '\0' }
     },
     {   /* Bitcoin regtest. This must remain immediately after WALLY_NETWORK_BITCOIN_TESTNET */
         WALLY_NETWORK_BITCOIN_REGTEST,
         WALLY_ADDRESS_VERSION_P2PKH_TESTNET,
         WALLY_ADDRESS_VERSION_P2SH_TESTNET,
         WALLY_ADDRESS_VERSION_WIF_TESTNET,
-        { 'b', 'c', 'r', 't', '\0', '\0', '\0', '\0' }
+        0,
+        { 'b', 'c', 'r', 't', '\0' },
+        { '\0', '\0', '\0', '\0' }
     },
     {
         WALLY_NETWORK_LIQUID,
         WALLY_ADDRESS_VERSION_P2PKH_LIQUID,
         WALLY_ADDRESS_VERSION_P2SH_LIQUID,
         WALLY_ADDRESS_VERSION_WIF_MAINNET,
-        { 'e', 'x', '\0', '\0', '\0', '\0', '\0', '\0' }
+        12,
+        { 'e', 'x', '\0', '\0', '\0' },
+        { 'l', 'q', '\0', '\0' }
     },
     {
         WALLY_NETWORK_LIQUID_TESTNET,
         WALLY_ADDRESS_VERSION_P2PKH_LIQUID_TESTNET,
         WALLY_ADDRESS_VERSION_P2SH_LIQUID_TESTNET,
         WALLY_ADDRESS_VERSION_WIF_TESTNET,
-        { 't', 'e', 'x', '\0', '\0', '\0', '\0', '\0' }
+        23,
+        { 't', 'e', 'x', '\0', '\0' },
+        { 't', 'l', 'q', '\0' }
     },
     {
         WALLY_NETWORK_LIQUID_REGTEST,
         WALLY_ADDRESS_VERSION_P2PKH_LIQUID_REGTEST,
         WALLY_ADDRESS_VERSION_P2SH_LIQUID_REGTEST,
         WALLY_ADDRESS_VERSION_WIF_TESTNET,
-        { 'e', 'r', 't', '\0', '\0', '\0', '\0', '\0' }
+        4,
+        { 'e', 'r', 't', '\0', '\0' },
+        { 'e', 'l', '\0', '\0' }
     },
 };
 
@@ -271,8 +291,8 @@ static const struct addr_ver_t *addr_ver_from_family(
     const char *family, size_t family_len, uint32_t network)
 {
     const struct addr_ver_t *addr_ver = addr_ver_from_network(network);
-    if (!addr_ver || !family || strlen(addr_ver->family) != family_len ||
-        memcmp(family, addr_ver->family, family_len))
+    if (!addr_ver || !family || strlen(addr_ver->bech32) != family_len ||
+        memcmp(family, addr_ver->bech32, family_len))
         return NULL; /* Not found or mismatched address version */
     return addr_ver; /* Found */
 }
@@ -281,7 +301,14 @@ static const struct addr_ver_t *addr_ver_from_family(
 static const struct ms_builtin_t *builtin_get(const ms_node *node);
 static int generate_script(ms_ctx *ctx, ms_node *node,
                            unsigned char *script, size_t script_len, size_t *written);
-static bool is_valid_policy_map(const struct wally_map *map_in);
+static int is_valid_policy_map(const struct wally_map *map_in, bool *is_elements);
+
+static bool is_elements_policy_map(const struct wally_map *map_in)
+{
+    /* Elements policy maps must have the blinding key @B first */
+    return map_in->num_items && map_in->items[0].key_len == 2 &&
+        map_in->items[0].key[0] == '@' && map_in->items[0].key[1] == 'B';
+}
 
 /* Wrapper for strtoll */
 static bool strtoll_n(const char *str, size_t str_len, int64_t *v)
@@ -290,7 +317,12 @@ static bool strtoll_n(const char *str, size_t str_len, int64_t *v)
     char *end = NULL;
 
     if (!str_len || str_len > sizeof(buf) - 1u ||
-        (str[0] != '-' && (str[0] < '0' || str[0] > '9')))
+        /* Must start with '-' or a number */
+        (str[0] != '-' && (str[0] < '0' || str[0] > '9')) ||
+        /* Must not contain leading zeros */
+        (str[0] == '0' && str_len > 1) ||
+        /* Must not be negative and contain leading zeros */
+        (str[0] == '-' && str_len > 1 && str[1] == '0'))
         return false; /* Too short/long, or invalid format */
 
     memcpy(buf, str, str_len);
@@ -374,7 +406,8 @@ static bool is_identifer_char(char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 static bool is_policy_start_char(char c) { return c == '@'; }
-static bool is_policy_identifer_char(char c) { return c >= '0' && c <= '9'; }
+static bool is_policy_id_char(char c) { return c >= '0' && c <= '9'; }
+static bool is_elements_policy_id_char(char c) { return c == 'B' || is_policy_id_char(c); }
 
 static int canonicalize_impl(const char *descriptor,
                              const struct wally_map *vars_in, uint32_t flags,
@@ -386,7 +419,8 @@ static int canonicalize_impl(const char *descriptor,
     int key_index_hwm = -1;
     const char *p = descriptor, *start;
     char *out;
-    bool found_policy_single = false, found_policy_multi = false;;
+    bool found_policy_single = false, found_policy_multi = false;
+    bool found_policy_elements = false;
 
     *output = NULL;
     *num_substitutions = 0;
@@ -394,10 +428,15 @@ static int canonicalize_impl(const char *descriptor,
         return WALLY_EINVAL;
 
     if (flags & WALLY_MINISCRIPT_POLICY_TEMPLATE) {
-        if (!is_valid_policy_map(vars_in))
-            return WALLY_EINVAL; /* Invalid policy variables given */
+        const int ret = is_valid_policy_map(vars_in, &found_policy_elements);
+        if (ret != WALLY_OK)
+            return ret; /* Invalid policy variables given */
+#ifndef BUILD_ELEMENTS
+        if (found_policy_elements)
+            return WALLY_EINVAL; /* No Elements support */
+#endif
         is_id_start = is_policy_start_char;
-        is_id_char = is_policy_identifer_char;
+        is_id_char = found_policy_elements ? is_elements_policy_id_char : is_policy_id_char;
     }
 
     /* First, find the length of the canonicalized descriptor */
@@ -432,6 +471,17 @@ static int canonicalize_impl(const char *descriptor,
                         return WALLY_EINVAL; /* Must be ordered with no gaps */
                     if (key_index > key_index_hwm)
                         key_index_hwm = key_index;
+                    if (found_policy_elements && key_index == 0) {
+                        /* The blinding key in a ct() policy */
+                        if (*p != ')' && *p != ',')
+                            return WALLY_EINVAL; /* Must be a single key */
+                        continue;
+                    }
+                    /* Check for a key path. Note that policies, unlike
+                     * raw descriptors, cannot be used to encode single
+                     * keys (as they are used to register wallet structures,
+                     * not to expose single addresses).
+                     */
                     if (*p++ != '/')
                         return WALLY_EINVAL;
                     ++required_len;
@@ -531,11 +581,30 @@ static bool node_has_uncompressed_key(const ms_ctx *ctx, const ms_node *node)
     return false;
 }
 
+static int node_is_top(const ms_node *node)
+{
+    /* True if this is the top node in the descriptor
+     * (disregarding any ct() parent for Elements).
+     */
+#ifdef BUILD_ELEMENTS
+    return !node->parent || node->parent->kind == KIND_DESCRIPTOR_CT;
+#else
+    return !node->parent;
+#endif
+}
+
 static bool node_is_root(const ms_node *node)
 {
     /* True if this is a (possibly temporary) top level node, or an argument of a builtin */
     return !node->parent || node->parent->builtin;
 }
+
+#ifdef BUILD_ELEMENTS
+static bool node_is_ct(const ms_node *node)
+{
+    return !node->parent && node->kind == KIND_DESCRIPTOR_CT;
+}
+#endif
 
 static void node_free(ms_node *node)
 {
@@ -546,7 +615,8 @@ static void node_free(ms_node *node)
             node_free(child);
             child = next;
         }
-        if (node->kind & (KIND_RAW | KIND_ADDRESS) || node->kind == KIND_PUBLIC_KEY || node->kind == KIND_PRIVATE_KEY)
+        if (node->kind & (KIND_RAW | KIND_ADDRESS) ||
+            node->kind == KIND_PUBLIC_KEY || node->kind == KIND_PRIVATE_KEY)
             clear_and_free((void*)node->data, node->data_len);
         clear_and_free(node, sizeof(*node));
     }
@@ -574,10 +644,20 @@ int wally_descriptor_free(ms_ctx *ctx)
     return WALLY_OK;
 }
 
+static bool child_is_valid_script(const ms_node *node)
+{
+    /* Miniscript children must be top-level, i.e. type B. Descriptor-only
+     * children (e.g. sortedmulti) have no miniscript type and are not checked.
+     */
+    return !(node->child->kind & KIND_MINISCRIPT) ||
+           (node->child->type_properties & TYPE_B);
+}
+
 static int verify_sh(ms_ctx *ctx, ms_node *node)
 {
     (void)ctx;
-    if (node->parent || !node->child->builtin)
+    if (!node_is_top(node) || !node->child->builtin ||
+        !child_is_valid_script(node))
         return WALLY_EINVAL;
 
     node->type_properties = node->child->type_properties;
@@ -587,9 +667,11 @@ static int verify_sh(ms_ctx *ctx, ms_node *node)
 static int verify_wsh(ms_ctx *ctx, ms_node *node)
 {
     (void)ctx;
-    if (node->parent && node->parent->kind != KIND_DESCRIPTOR_SH)
+    if (node->parent && node->parent->kind != KIND_DESCRIPTOR_SH &&
+        node->parent->kind != KIND_DESCRIPTOR_CT)
         return WALLY_EINVAL;
-    if (!node->child->builtin || node_has_uncompressed_key(ctx, node))
+    if (!node->child->builtin || !child_is_valid_script(node) ||
+        node_has_uncompressed_key(ctx, node))
         return WALLY_EINVAL;
 
     node->type_properties = node->child->type_properties;
@@ -630,7 +712,7 @@ static int verify_combo(ms_ctx *ctx, ms_node *node)
     const bool has_uncompressed_key = node_has_uncompressed_key(ctx, node);
     int ret;
 
-    if (node->parent)
+    if (!node_is_top(node))
         return WALLY_EINVAL;
 
     if (has_uncompressed_key) {
@@ -654,23 +736,22 @@ static int verify_combo(ms_ctx *ctx, ms_node *node)
 static int verify_multi(ms_ctx *ctx, ms_node *node)
 {
     (void)ctx;
-    const int64_t count = node_get_child_count(node);
-    ms_node *top, *key;
+    const ms_node *top = node->child;
+    ms_node *key = top ? top->next : NULL;
+    int64_t key_count = 0;
 
-    if (count < 2 || count - 1 > MINISCRIPT_MULTI_MAX)
+    if (!top || !key || top->builtin ||
+        top->kind != KIND_NUMBER || top->number <= 0)
         return WALLY_EINVAL;
 
-    top = node->child;
-    if (!top->next || top->builtin || top->kind != KIND_NUMBER ||
-        top->number <= 0 || count < top->number)
-        return WALLY_EINVAL;
-
-    key = top->next;
     while (key) {
-        if (key->builtin || !(key->kind & KIND_KEY))
+        if (key->builtin || !(key->kind & KIND_KEY) ||
+            ++key_count > MINISCRIPT_MULTI_MAX)
             return WALLY_EINVAL;
         key = key->next;
     }
+    if (top->number > key_count)
+        return WALLY_EINVAL;
 
     node->type_properties = builtin_get(node)->type_properties;
     return WALLY_OK;
@@ -709,7 +790,7 @@ static int verify_tr(ms_ctx *ctx, ms_node *node)
     const uint32_t child_count = node_get_child_count(node);
     if (child_count != 1u)
         return WALLY_EINVAL; /* FIXME: Support script paths */
-    if (node->parent || node->child->builtin || !(node->child->kind & KIND_KEY) ||
+    if (!node_is_top(node) || node->child->builtin || !(node->child->kind & KIND_KEY) ||
         node_has_uncompressed_key(ctx, node))
         return WALLY_EINVAL;
     node->type_properties = builtin_get(node)->type_properties;
@@ -1003,6 +1084,52 @@ static int verify_thresh(ms_ctx *ctx, ms_node *node)
     return WALLY_OK;
 }
 
+#ifdef BUILD_ELEMENTS
+static int verify_ct(ms_ctx *ctx, ms_node *node)
+{
+    (void)ctx;
+    if (node->parent || node->wrapper_str[0])
+        return WALLY_EINVAL;
+    if (node->child->kind != KIND_DESCRIPTOR_SLIP77 &&
+        !(node->child->kind & KIND_KEY) &&
+        node->child->kind != KIND_DESCRIPTOR_ELIP151)
+        return WALLY_EINVAL;
+    if (node->child->kind & KIND_KEY) {
+        if (node_has_uncompressed_key(ctx, node) ||
+            (node->flags & WALLY_MS_IS_X_ONLY))
+        return WALLY_EINVAL; /* Blinding keys must be compressed non-x-only */
+    }
+    /* Ensure the second child is a valid top level node */
+    switch (node->child->next->kind) {
+    case KIND_DESCRIPTOR_PK | KIND_MINISCRIPT_PK:
+    case KIND_DESCRIPTOR_PKH | KIND_MINISCRIPT_PKH:
+    case KIND_DESCRIPTOR_MULTI | KIND_MINISCRIPT_MULTI:
+    case KIND_DESCRIPTOR_MULTI_S:
+    case KIND_DESCRIPTOR_SH:
+    case KIND_DESCRIPTOR_WPKH:
+    case KIND_DESCRIPTOR_WSH:
+    case KIND_DESCRIPTOR_COMBO:
+    case KIND_DESCRIPTOR_TR:
+    case KIND_MINISCRIPT_PK_K:
+    case KIND_MINISCRIPT_PK_H:
+        return WALLY_OK;
+    }
+    return WALLY_EINVAL;
+}
+
+static int verify_slip77(ms_ctx *ctx, ms_node *node)
+{
+    (void)ctx;
+    if (!node->parent || node->parent->kind != KIND_DESCRIPTOR_CT)
+        return WALLY_EINVAL;
+    if (node->child->builtin || !(node->child->kind & KIND_RAW) ||
+        node->child->data_len != 32 || node->wrapper_str[0])
+
+        return WALLY_EINVAL;
+    return WALLY_OK;
+}
+#endif /* ifdef BUILD_ELEMENTS */
+
 static int node_verify_wrappers(ms_node *node)
 {
     uint32_t *properties = &node->type_properties;
@@ -1230,7 +1357,8 @@ static int generate_sh_wsh(ms_ctx *ctx, ms_node *node,
     return ret;
 }
 
-static int generate_checksig(unsigned char *script, size_t script_len, size_t *written)
+static int generate_inplace_checksig(unsigned char *script, size_t script_len,
+                                     size_t *written)
 {
     if (!*written || (*written + 1 > WITNESS_SCRIPT_MAX_SIZE))
         return WALLY_EINVAL;
@@ -1245,14 +1373,18 @@ static int generate_pk(ms_ctx *ctx, ms_node *node,
                        unsigned char *script, size_t script_len, size_t *written)
 {
     int ret = generate_pk_k(ctx, node, script, script_len, written);
-    return ret == WALLY_OK ? generate_checksig(script, script_len, written) : ret;
+    if (ret == WALLY_OK)
+       ret = generate_inplace_checksig(script, script_len, written);
+    return ret;
 }
 
 static int generate_pkh(ms_ctx *ctx, ms_node *node,
                         unsigned char *script, size_t script_len, size_t *written)
 {
     int ret = generate_pk_h(ctx, node, script, script_len, written);
-    return ret == WALLY_OK ? generate_checksig(script, script_len, written) : ret;
+    if (ret == WALLY_OK)
+        ret = generate_inplace_checksig(script, script_len, written);
+    return ret;
 }
 
 static int generate_wpkh(ms_ctx *ctx, ms_node *node,
@@ -1275,7 +1407,8 @@ static int generate_wpkh(ms_ctx *ctx, ms_node *node,
             if (script_len < required) {
                 *written = required; /* To generate, not for the final script */
             } else {
-                ret = wally_witness_program_from_bytes(script, output_len, WALLY_SCRIPT_HASH160,
+                ret = wally_witness_program_from_bytes(script, output_len,
+                                                       WALLY_SCRIPT_HASH160,
                                                        output, final_len, written);
                 if (ret == WALLY_OK && *written <= script_len)
                     memcpy(script, output, *written);
@@ -1301,8 +1434,8 @@ static int generate_sh_wpkh(ms_ctx *ctx, ms_node *node,
     memcpy(&fake_ctx, ctx, sizeof(fake_ctx));
     fake_ctx.variant = 2; /* Generate wpkh from the combo node */
     return builtin_get(&sh_node)->generate_fn(&fake_ctx, &sh_node,
-                                             script, script_len,
-                                             written);
+                                              script, script_len,
+                                              written);
 }
 
 static int generate_combo(ms_ctx *ctx, ms_node *node,
@@ -1349,7 +1482,7 @@ static int generate_multi(ms_ctx *ctx, ms_node *node,
         ret = generate_script(ctx, child,
                               item->pubkey, sizeof(item->pubkey), &item->pubkey_len);
         if (ret == WALLY_OK && item->pubkey_len > sizeof(item->pubkey))
-            ret = WALLY_EINVAL; /* FIXME: check for valid pubkey lengths */
+            ret = WALLY_ERROR; /* FIXME: check for valid pubkey lengths */
         child = child->next;
     }
 
@@ -1435,7 +1568,7 @@ static int generate_tr(ms_ctx *ctx, ms_node *node,
 
     /* Tweak it into a compressed pubkey */
 #ifdef BUILD_ELEMENTS
-    if (node->flags & WALLY_MS_IS_ELEMENTS)
+    if (ctx->features & WALLY_MS_IS_ELEMENTS)
         tweak_flags = EC_FLAG_ELEMENTS;
 #endif
     ret = wally_ec_public_key_bip341_tweak(pubkey + 1, pubkey_len - 1,
@@ -1456,31 +1589,31 @@ static int generate_delay(ms_ctx *ctx, ms_node *node,
                           unsigned char *script, size_t script_len, size_t *written)
 {
     int ret;
-    size_t output_len = *written;
+    size_t output_len;
     if (!node->child || !node_is_root(node) || !node->builtin)
         return WALLY_EINVAL;
 
     ret = generate_script(ctx, node->child, script, script_len, &output_len);
-    if (ret != WALLY_OK)
-        return ret;
-
-    *written = output_len + 1;
-    if (*written <= script_len) {
-        if (node->kind == KIND_MINISCRIPT_OLDER)
-            script[output_len] = OP_CHECKSEQUENCEVERIFY;
-        else if (node->kind == KIND_MINISCRIPT_AFTER)
-            script[output_len] = OP_CHECKLOCKTIMEVERIFY;
-        else
-            ret = WALLY_ERROR; /* Shouldn't happen */
+    if (ret == WALLY_OK) {
+        *written = output_len + 1;
+        if (*written <= script_len) {
+            if (node->kind == KIND_MINISCRIPT_OLDER)
+                script[output_len] = OP_CHECKSEQUENCEVERIFY;
+            else if (node->kind == KIND_MINISCRIPT_AFTER)
+                script[output_len] = OP_CHECKLOCKTIMEVERIFY;
+            else
+                ret = WALLY_ERROR; /* Shouldn't happen */
+        }
     }
     return ret;
 }
 
 static int generate_hash_type(ms_ctx *ctx, ms_node *node,
-                              unsigned char *script, size_t script_len, size_t *written)
+                              unsigned char *script, size_t script_len,
+                              size_t *written)
 {
     int ret;
-    size_t hash_size,  output_len = *written, remaining_len = 0;
+    size_t hash_size,  remaining_len = 0;
     unsigned char op_code;
 
     if (!node->child || !node_is_root(node) || !node->builtin)
@@ -1503,18 +1636,18 @@ static int generate_hash_type(ms_ctx *ctx, ms_node *node,
 
     if (script_len >= 7)
         remaining_len = script_len - 7;
-    ret = generate_script(ctx, node->child, script + 6, remaining_len, &output_len);
+    ret = generate_script(ctx, node->child, script + 6, remaining_len, written);
     if (ret == WALLY_OK) {
-        *written = output_len + 7;
-        if (*written <= script_len) {
+        if (*written + 7 <= script_len) {
             script[0] = OP_SIZE;
             script[1] = 0x01;
             script[2] = 0x20;
             script[3] = OP_EQUALVERIFY;
             script[4] = op_code;
             script[5] = hash_size;
-            script[6 + output_len] = OP_EQUAL;
+            script[6 + *written] = OP_EQUAL;
         }
+        *written += 7;
     }
     return ret;
 }
@@ -1542,7 +1675,7 @@ static int generate_concat(ms_ctx *ctx, ms_node *node, size_t target_num,
     }
 
     for (i = 0; i < target_num; ++i) {
-        size_t output_len = 0, remaining_len = 0;
+        size_t output_len, remaining_len = 0;
 
         if (insert_len[i] && offset + insert_len[i] <= script_len)
             memcpy(script + offset, insert[i], insert_len[i]);
@@ -1704,12 +1837,13 @@ static int generate_thresh(ms_ctx *ctx, ms_node *node,
     return ret;
 }
 
-static int generate_wrappers(ms_node *node,
-                             unsigned char *script, size_t script_len, size_t *written)
+static int generate_inplace_wrappers(ms_node *node,
+                                     unsigned char *script, size_t script_len,
+                                     size_t *written)
 {
-    size_t i;
+    size_t i = strlen(node->wrapper_str);
 
-    if (node->wrapper_str[0] == '\0')
+    if (!i)
         return WALLY_OK; /* No wrappers */
 
     if (!*written)
@@ -1721,9 +1855,9 @@ static int generate_wrappers(ms_node *node,
 #define WRAP_REQUIRE_END } break
 
     /* Generate the nodes wrappers in reserve order */
-    for (i = strlen(node->wrapper_str); i != 0; --i) {
+    while (i--) {
         size_t output_len = 0;
-        switch(node->wrapper_str[i - 1]) {
+        switch(node->wrapper_str[i]) {
         case 'a':
             WRAP_REQUIRE(2, 1);
             script[0] = OP_TOALTSTACK;
@@ -1757,6 +1891,10 @@ static int generate_wrappers(ms_node *node,
                 output_len = 1;
             } else {
                 unsigned char *last = script + *written - 1;
+                /* The following check cannot happen, but scan-build believes
+                 * it can - check for it to avoid false positives */
+                if (last < script)
+                    return WALLY_ERROR;
                 if (*last == OP_EQUAL)
                     *last = OP_EQUALVERIFY;
                 else if (*last == OP_NUMEQUAL)
@@ -1956,12 +2094,40 @@ static const struct ms_builtin_t g_builtins[] = {
         KIND_MINISCRIPT_THRESH, TYPE_B | PROP_D | PROP_U,
         0xffffffff, verify_thresh, generate_thresh
     }
+    /* Elements confidential descriptors */
+#ifdef BUILD_ELEMENTS
+    , {
+        I_NAME("ct"),
+        KIND_DESCRIPTOR_CT,
+        TYPE_NONE,
+        2, verify_ct, NULL /* Generation is skipped for this node type */
+    }, {
+        I_NAME("slip77"),
+        KIND_DESCRIPTOR_SLIP77,
+        TYPE_NONE,
+        1, verify_slip77, NULL /* Generation is skipped for this node type */
+    }
+#endif /* ifdef BUILD_ELEMENTS */
 };
 #undef I_NAME
+
+#ifdef BUILD_ELEMENTS
+static inline bool builtin_is_elements(const char *name, size_t name_len)
+{
+    /* Elements descriptor builtins are prefixed with "el" */
+    return name_len > 2 && name[0] == 'e' && name[1] == 'l';
+}
+#endif /* ifdef BUILD_ELEMENTS */
 
 static unsigned char builtin_lookup(const char *name, size_t name_len, uint32_t kind)
 {
     unsigned char i;
+#ifdef BUILD_ELEMENTS
+    if (builtin_is_elements(name, name_len)) {
+        name += 2; /* Look up without matching the prefix */
+        name_len -= 2;
+    }
+#endif /* ifdef BUILD_ELEMENTS */
 
     for (i = 0; i < NUM_ELEMS(g_builtins); ++i) {
         if ((g_builtins[i].kind & kind) &&
@@ -1981,7 +2147,8 @@ static int generate_script(ms_ctx *ctx, ms_node *node,
                            unsigned char *script, size_t script_len, size_t *written)
 {
     int ret = WALLY_EINVAL;
-    size_t output_len = *written;
+    size_t output_len = 0;
+    *written = 0;
 
     if (node->builtin) {
         ret = builtin_get(node)->generate_fn(ctx, node, script, script_len, &output_len);
@@ -2050,7 +2217,7 @@ static int generate_script(ms_ctx *ctx, ms_node *node,
         }
     }
     if (ret == WALLY_OK) {
-        ret = generate_wrappers(node, script, script_len, &output_len);
+        ret = generate_inplace_wrappers(node, script, script_len, &output_len);
         if (ret == WALLY_OK)
             *written = output_len;
     }
@@ -2121,69 +2288,99 @@ static int analyze_address(ms_ctx *ctx, const char *str, size_t str_len,
     return ret;
 }
 
-/* take the possible hex data in node->data, if it is a valid pubkey
+/* take the possible hex data in node->data, if it is a valid key then
  * convert it to an allocated binary buffer and make this node a key node
  */
-static int analyze_pubkey_hex(ms_ctx *ctx, ms_node *node,
-                              uint32_t flags, bool *is_hex)
+static int analyze_key_hex(ms_ctx *ctx, ms_node *node,
+                           uint32_t flags, bool is_ct_key, bool *is_hex)
 {
-    unsigned char pubkey[EC_PUBLIC_KEY_UNCOMPRESSED_LEN];
-    size_t pubkey_len;
-    bool allow_xonly, make_xonly = false;
+    unsigned char key[EC_PUBLIC_KEY_UNCOMPRESSED_LEN], *key_p = key;
+    size_t key_len;
+    bool allow_xonly, make_xonly = false, is_private = false;
 
-     *is_hex = wally_hex_n_to_bytes(node->data, node->data_len,
-                                    pubkey, sizeof(pubkey), &pubkey_len) == WALLY_OK;
-     if (!*is_hex || pubkey_len > sizeof(pubkey))
-        return WALLY_OK; /* Not hex, or too long */
+    *is_hex = wally_hex_n_to_bytes(node->data, node->data_len,
+                                   key, sizeof(key), &key_len) == WALLY_OK;
+    if (!*is_hex)
+        return WALLY_OK; /* Not a hex string */
 
-    if (wally_ec_public_key_verify(pubkey, pubkey_len) != WALLY_OK &&
-        wally_ec_xonly_public_key_verify(pubkey, pubkey_len) != WALLY_OK)
-        return WALLY_OK; /* Not a valid pubkey */
+    if (key_len == EC_PRIVATE_KEY_LEN && is_ct_key) {
+        if (wally_ec_private_key_verify(key, key_len) != WALLY_OK)
+            return WALLY_OK; /* Not a valid private key */
+        is_private = true;
+    } else if (key_len == EC_XONLY_PUBLIC_KEY_LEN) {
+        if (wally_ec_xonly_public_key_verify(key, key_len) != WALLY_OK)
+            return WALLY_OK; /* Not a valid x-only key */
+    } else if (key_len == EC_PUBLIC_KEY_LEN ||
+               key_len == EC_PUBLIC_KEY_UNCOMPRESSED_LEN) {
+        if (wally_ec_public_key_verify(key, key_len) != WALLY_OK)
+            return WALLY_OK; /* Not a valid compressed/uncompressed pubkey */
+    } else
+        return WALLY_OK; /* Not a pubkey */
 
-    make_xonly = node->parent &&
-        (node->parent->kind == KIND_DESCRIPTOR_RAW_TR ||
-         node->parent->kind == KIND_DESCRIPTOR_TR);
-    allow_xonly = make_xonly || flags & WALLY_MINISCRIPT_TAPSCRIPT;
-    if (pubkey_len == EC_PUBLIC_KEY_UNCOMPRESSED_LEN && allow_xonly)
-        return WALLY_OK; /* Uncompressed key not allowed here */
-    if (pubkey_len == EC_XONLY_PUBLIC_KEY_LEN && !allow_xonly)
-        return WALLY_OK; /* X-only not allowed here */
-    if (pubkey_len != EC_XONLY_PUBLIC_KEY_LEN) {
-        if (flags & WALLY_MINISCRIPT_TAPSCRIPT)
-            return WALLY_OK; /* Only X-only pubkeys allowed under tapscript */
-        if (make_xonly) {
-            /* Convert to x-only */
-            --pubkey_len;
-            memmove(pubkey, pubkey + 1, pubkey_len);
+    if (!is_private) {
+        /* Ensure the pubkey is allowed in this context/convert as needed */
+        make_xonly = node->parent &&
+            (node->parent->kind == KIND_DESCRIPTOR_RAW_TR ||
+             node->parent->kind == KIND_DESCRIPTOR_TR);
+        allow_xonly = make_xonly || flags & WALLY_MINISCRIPT_TAPSCRIPT;
+        if (key_len == EC_PUBLIC_KEY_UNCOMPRESSED_LEN && allow_xonly)
+            return WALLY_OK; /* Uncompressed key not allowed here */
+        if (key_len == EC_XONLY_PUBLIC_KEY_LEN && !allow_xonly)
+            return WALLY_OK; /* X-only not allowed here */
+        if (key_len != EC_XONLY_PUBLIC_KEY_LEN) {
+            if (flags & WALLY_MINISCRIPT_TAPSCRIPT)
+                return WALLY_OK; /* Only X-only pubkeys allowed under tapscript */
+            if (make_xonly) {
+                /* Convert to x-only */
+                --key_len;
+                ++key_p;
+            }
         }
     }
 
-    if (!clone_bytes((unsigned char **)&node->data, pubkey, pubkey_len))
+    if (!clone_bytes((unsigned char **)&node->data, key_p, key_len))
         return WALLY_ENOMEM;
-    node->data_len = pubkey_len;
+    node->data_len = key_len;
 
-    if (pubkey_len == EC_PUBLIC_KEY_UNCOMPRESSED_LEN) {
+    if (is_ct_key)
+        ctx->features |= WALLY_MS_IS_ELIP150;
+    if (is_private) {
+        node->kind = KIND_PRIVATE_KEY;
+        node->flags |= (WALLY_MS_IS_PRIVATE | WALLY_MS_IS_RAW);
+        return WALLY_OK;
+    }
+    node->kind = KIND_PUBLIC_KEY;
+    if (is_ct_key)
+        return WALLY_OK;
+    if (key_len == EC_PUBLIC_KEY_UNCOMPRESSED_LEN) {
         node->flags |= WALLY_MS_IS_UNCOMPRESSED;
         ctx->features |= WALLY_MS_IS_UNCOMPRESSED;
     }
-    if (pubkey_len == EC_XONLY_PUBLIC_KEY_LEN) {
+    if (key_len == EC_XONLY_PUBLIC_KEY_LEN) {
         node->flags |= WALLY_MS_IS_X_ONLY;
         ctx->features |= WALLY_MS_IS_X_ONLY;
     }
-    ctx->features |= WALLY_MS_IS_RAW;
-    node->kind = KIND_PUBLIC_KEY;
     node->flags |= WALLY_MS_IS_RAW;
+    ctx->features |= WALLY_MS_IS_RAW;
     return ctx_add_key_node(ctx, node);
 }
 
 static int analyze_miniscript_key(ms_ctx *ctx, uint32_t flags,
-                                  ms_node *node, ms_node *parent)
+                                  ms_node *node, ms_node *parent, bool force_ct)
 {
     unsigned char privkey[2 + EC_PRIVATE_KEY_LEN + BASE58_CHECKSUM_LEN];
     struct ext_key extkey;
-    size_t privkey_len, size;
+    size_t privkey_len = 0, size;
     int ret;
     bool is_hex;
+#ifdef BUILD_ELEMENTS
+    /* Whether we are the blinding key child of a ct() expression */
+    const bool is_ct_key = force_ct || (parent && parent->kind == KIND_DESCRIPTOR_CT &&
+        !parent->child); /* If no child, we are the first child */
+#else
+    const bool is_ct_key = false;
+    (void)force_ct;
+#endif
 
     if (!node || (parent && !parent->builtin))
         return WALLY_EINVAL;
@@ -2222,15 +2419,16 @@ static int analyze_miniscript_key(ms_ctx *ctx, uint32_t flags,
         node->data_len -= size;
     }
 
-    /* check key (public key) */
-    ret = analyze_pubkey_hex(ctx, node, flags, &is_hex);
+    /* Check for a hex public key (hex private keys allowed for ct() only) */
+    ret = analyze_key_hex(ctx, node, flags, is_ct_key, &is_hex);
     if (ret == WALLY_OK && is_hex)
         return WALLY_OK;
 
-    /* check key (private key(wif)) */
-    ret = wally_base58_n_to_bytes(node->data, node->data_len, BASE58_FLAG_CHECKSUM,
-                                  privkey, sizeof(privkey), &privkey_len);
-    if (ret == WALLY_OK && privkey_len <= EC_PRIVATE_KEY_LEN + 2) {
+    /* Check for a WIF private key (not allowed for ct() blinding keys) */
+    if (!is_ct_key)
+        ret = wally_base58_n_to_bytes(node->data, node->data_len, BASE58_FLAG_CHECKSUM,
+                                      privkey, sizeof(privkey), &privkey_len);
+    if (ret == WALLY_OK && privkey_len && privkey_len <= EC_PRIVATE_KEY_LEN + 2) {
         if (ctx->addr_ver && ctx->addr_ver->version_wif != privkey[0])
             return WALLY_EINVAL;
         if (privkey_len == EC_PRIVATE_KEY_LEN + 1) {
@@ -2257,7 +2455,7 @@ static int analyze_miniscript_key(ms_ctx *ctx, uint32_t flags,
         return ret;
     }
 
-    /* check bip32 key */
+    /* Check for a bip32 key */
     if ((node->child_path = memchr(node->data, '/', node->data_len))) {
         node->child_path_len = node->data_len - (node->child_path - node->data);
         node->data_len = node->child_path - node->data; /* Trim to bip32 key */
@@ -2274,6 +2472,11 @@ static int analyze_miniscript_key(ms_ctx *ctx, uint32_t flags,
             num_elems = (features & BIP32_PATH_LEN_MASK) >> BIP32_PATH_LEN_SHIFT;
             /* TODO: Check length of key origin plus our length < 255 */
             num_multi = (features & BIP32_PATH_MULTI_MASK) >> BIP32_PATH_MULTI_SHIFT;
+            if (is_ct_key &&
+                (features & (BIP32_PATH_IS_WILDCARD | BIP32_PATH_IS_MULTIPATH))) {
+                /* ct() blinding keys must resolve to a single key */
+                return WALLY_EINVAL;
+            }
             if (num_multi) {
                 if (ctx->num_multipaths != 1 && ctx->num_multipaths != num_multi)
                     return WALLY_EINVAL; /* Different multi-path lengths */
@@ -2301,8 +2504,11 @@ static int analyze_miniscript_key(ms_ctx *ctx, uint32_t flags,
 
     if (extkey.priv_key[0] == BIP32_FLAG_KEY_PRIVATE) {
         node->kind = KIND_BIP32_PRIVATE_KEY;
-        ctx->features |= WALLY_MS_IS_PRIVATE;
         node->flags |= WALLY_MS_IS_PRIVATE;
+        if (!is_ct_key) {
+            /* MS_IS_PRIVATE refers only to signing keys - not blinding keys */
+            ctx->features |= WALLY_MS_IS_PRIVATE;
+        }
     } else
         node->kind = KIND_BIP32_PUBLIC_KEY;
 
@@ -2316,11 +2522,15 @@ static int analyze_miniscript_key(ms_ctx *ctx, uint32_t flags,
     }
 
     if (ret == WALLY_OK) {
-        if (flags & WALLY_MINISCRIPT_TAPSCRIPT) {
-            node->flags |= WALLY_MS_IS_X_ONLY;
-            ctx->features |= WALLY_MS_IS_X_ONLY;
+        if (is_ct_key) {
+            ctx->features |= WALLY_MS_IS_ELIP150;
+        } else {
+            if (flags & WALLY_MINISCRIPT_TAPSCRIPT) {
+                node->flags |= WALLY_MS_IS_X_ONLY;
+                ctx->features |= WALLY_MS_IS_X_ONLY;
+            }
+            ret = ctx_add_key_node(ctx, node);
         }
-        ret = ctx_add_key_node(ctx, node);
     }
     wally_clear(&extkey, sizeof(extkey));
     return ret;
@@ -2340,9 +2550,11 @@ static int analyze_miniscript_value(ms_ctx *ctx, const char *str, size_t str_len
         const uint32_t kind = parent->kind;
         if (kind == KIND_DESCRIPTOR_RAW || kind == KIND_MINISCRIPT_SHA256 ||
             kind == KIND_MINISCRIPT_HASH256 || kind == KIND_MINISCRIPT_RIPEMD160 ||
-            kind == KIND_MINISCRIPT_HASH160) {
-            int ret = wally_hex_n_verify(str, str_len);
-            if (ret == WALLY_OK) {
+            kind == KIND_MINISCRIPT_HASH160 || kind == KIND_DESCRIPTOR_SLIP77) {
+            int ret;
+            if (kind == KIND_DESCRIPTOR_SLIP77 && str_len != 64)
+                ret = WALLY_EINVAL; /* slip77 blinding keys must be 32 bytes */
+            else if ((ret = wally_hex_n_verify(str, str_len)) == WALLY_OK) {
                 if (!(node->data = wally_malloc(str_len / 2)))
                     ret = WALLY_ENOMEM;
                 else {
@@ -2352,6 +2564,9 @@ static int analyze_miniscript_value(ms_ctx *ctx, const char *str, size_t str_len
                                          &written);
                     node->data_len = written;
                     node->kind = KIND_RAW;
+                    if (kind == KIND_DESCRIPTOR_SLIP77) {
+                        ctx->features |= (WALLY_MS_IS_ELEMENTS | WALLY_MS_IS_SLIP77);
+                    }
                 }
             }
             return ret;
@@ -2367,7 +2582,8 @@ static int analyze_miniscript_value(ms_ctx *ctx, const char *str, size_t str_len
         node->kind = KIND_NUMBER;
         return WALLY_OK;
     }
-    return analyze_miniscript_key(ctx, flags, node, parent);
+    const bool force_ct = false;
+    return analyze_miniscript_key(ctx, flags, node, parent, force_ct);
 }
 
 static int analyze_miniscript(ms_ctx *ctx, const char *str, size_t str_len,
@@ -2384,11 +2600,6 @@ static int analyze_miniscript(ms_ctx *ctx, const char *str, size_t str_len,
         return WALLY_ENOMEM;
 
     node->parent = parent;
-#ifdef BUILD_ELEMENTS
-    if (ctx->features & WALLY_MS_IS_ELEMENTS) {
-        node->flags |= WALLY_MS_IS_ELEMENTS; /* Treat this node as an elements node */
-    }
-#endif
 
     for (i = 0; i < str_len; ++i) {
         if (!node->builtin && str[i] == ':') {
@@ -2414,6 +2625,11 @@ static int analyze_miniscript(ms_ctx *ctx, const char *str, size_t str_len,
                     /* Not a pure descriptor */
                     ctx->features &= ~WALLY_MS_IS_DESCRIPTOR;
                 }
+#ifdef BUILD_ELEMENTS
+                if (builtin_is_elements(str + offset, i - offset)) {
+                    ctx->features |= WALLY_MS_IS_ELEMENTS;
+                }
+#endif /* ifdef BUILD_ELEMENTS */
                 offset = i + 1;
                 child_offset = offset;
             }
@@ -2470,6 +2686,11 @@ static int analyze_miniscript(ms_ctx *ctx, const char *str, size_t str_len,
             }
         }
     }
+
+    /* A nested expression must consume its entire input. The top
+     * level is delimited by its checksum instead. */
+    if (ret == WALLY_OK && parent && node->builtin && offset != str_len)
+        ret = WALLY_EINVAL;
 
     if (ret == WALLY_OK && !seen_indent) {
         /* A constant value. Parse it ignoring any already added wrappers */
@@ -2606,6 +2827,13 @@ static int node_generation_size(const ms_node *node, size_t *total)
         case KIND_MINISCRIPT_AND_V:
             /* no-op */
             break;
+#ifdef BUILD_ELEMENTS
+        case KIND_DESCRIPTOR_CT:
+        case KIND_DESCRIPTOR_SLIP77:
+        case KIND_DESCRIPTOR_ELIP151:
+            /* Confidential blinding nodes don't change the script */
+            break;
+#endif
         default:
             return WALLY_ERROR; /* Should not happen! */
         }
@@ -2655,6 +2883,13 @@ static int node_generate_script(ms_ctx *ctx, uint32_t depth, uint32_t index,
 
     *written = 0;
 
+#ifdef BUILD_ELEMENTS
+    if (node->kind == KIND_DESCRIPTOR_CT) {
+        /* Generate using the actual descriptor as the root */
+        node = node->child->next;
+    }
+#endif
+
     for (i = 0; i < depth; ++i) {
         if (!node->child)
             return WALLY_EINVAL;
@@ -2687,7 +2922,7 @@ static uint32_t get_max_depth(const char *miniscript, size_t miniscript_len)
     return depth == 1 ? max_depth : 0xffffffff;
 }
 
-static bool is_valid_policy_map(const struct wally_map *map_in)
+static int is_valid_policy_map(const struct wally_map *map_in, bool *is_elements)
 {
     struct wally_map keys;
     ms_ctx ctx;
@@ -2695,6 +2930,8 @@ static bool is_valid_policy_map(const struct wally_map *map_in)
     int64_t v;
     size_t i;
     int ret = WALLY_OK;
+
+    *is_elements = false;
 
     if (!map_in || !map_in->num_items)
         return WALLY_EINVAL; /* Must contain at least one key expression */
@@ -2705,36 +2942,56 @@ static bool is_valid_policy_map(const struct wally_map *map_in)
     for (i = 0; ret == WALLY_OK && i < map_in->num_items; ++i) {
         const struct wally_map_item *item = &map_in->items[i];
         if (!item->key || item->key_len < 2 || item->key[0] != '@' ||
-            !strtoll_n((const char *)item->key + 1, item->key_len - 1, &v) || v < 0)
-            ret = WALLY_EINVAL; /* Policy keys can only be @n */
-        else if ((size_t)v != i)
-            ret = WALLY_EINVAL; /* Must be sorted in order from 0-n */
-        else if (!item->value || !item->value_len)
-            ret = WALLY_EINVAL; /* No key value */
-        else if (!(node = wally_calloc(sizeof(*node))))
-            ret = WALLY_EINVAL;
-        else {
-            node->data = (const char*)item->value;
-            node->data_len = item->value_len;
-            if (analyze_miniscript_key(&ctx, 0, node, NULL) != WALLY_OK ||
-                node->kind != KIND_BIP32_PUBLIC_KEY ||
-                node->child_path_len) {
+            !item->value || !item->value_len)
+            goto fail; /* No valid key/value */
+
+        if (i == 0 && item->key_len == 2 && item->key[1] == 'B') {
+            /* @B can be used as the first (blinding) key for ct() policies */
+            *is_elements = true;
+        } else {
+            /* Policy keys can only be @n: positive integers,
+               and must be sorted in order from 0-n */
+            if (!strtoll_n((const char *)item->key + 1, item->key_len - 1, &v) ||
+                v < 0 || (size_t)v + (*is_elements ? 1 : 0) != i)
+                goto fail;
+        }
+
+        if (!(node = wally_calloc(sizeof(*node)))) {
+            ret = WALLY_ENOMEM;
+            goto fail_nomem;
+        }
+
+        /* Parse the key data */
+        node->data = (const char*)item->value;
+        node->data_len = item->value_len;
+        const bool force_ct = *is_elements && i == 0;
+        ret = analyze_miniscript_key(&ctx, 0, node, NULL, force_ct);
+        if (ret == WALLY_OK) {
+            if (force_ct && node->kind == KIND_PRIVATE_KEY) {
+                /* Valid 64 byte hex blinding key: */
+                /* no-op */;
+            } else if (node->kind != KIND_BIP32_PUBLIC_KEY || node->child_path_len) {
                 ret = WALLY_EINVAL; /* Only BIP32 xpubs are allowed */
-            } else if (ctx.features & (WALLY_MS_IS_MULTIPATH | WALLY_MS_IS_RANGED)) {
+            }
+            if (ctx.features & (WALLY_MS_IS_MULTIPATH | WALLY_MS_IS_RANGED)) {
                 /* Range or multipath must be part of the expression, not the key */
                 ret = WALLY_EINVAL;
-            } else {
+            } else if (ret == WALLY_OK) {
                 ret = wally_map_add(&keys, item->value, item->value_len, NULL, 0);
             }
-            node_free(node);
         }
+        node_free(node);
     }
-    if (ret == WALLY_OK && keys.num_items != map_in->num_items)
-        ret = WALLY_EINVAL; /* One of more keys is not unique */
+    if (ret == WALLY_OK && keys.num_items != map_in->num_items) {
+        /* One of more keys is not unique */
+fail:
+        ret = WALLY_EINVAL;
+    }
+fail_nomem:
     clear_and_free(ctx.keys.items,
                    ctx.keys.num_items * sizeof(*ctx.keys.items));
     wally_map_clear(&keys);
-    return ret == WALLY_OK;
+    return ret;
 }
 
 int wally_descriptor_parse(const char *miniscript,
@@ -2772,6 +3029,10 @@ int wally_descriptor_parse(const char *miniscript,
     if (ret == WALLY_OK)
         ret = canonicalize_impl(miniscript, vars_in, flags & MS_FLAGS_CANONICALIZE,
                                 &ctx->src, &num_substitutions);
+    if (ret == WALLY_OK && (flags & WALLY_MINISCRIPT_POLICY_TEMPLATE)) {
+        if (!num_substitutions)
+            ret = WALLY_EINVAL; /* Policy with no keys substituted */
+    }
     if (ret == WALLY_OK) {
         ctx->src_len = strlen(ctx->src);
         ctx->features = WALLY_MS_IS_DESCRIPTOR; /* Un-set if miniscript found */
@@ -2787,12 +3048,17 @@ int wally_descriptor_parse(const char *miniscript,
         if (ret == WALLY_OK)
             ret = node_generation_size(ctx->top_node, &ctx->script_len);
         if (ret == WALLY_OK && (flags & WALLY_MINISCRIPT_POLICY_TEMPLATE)) {
-            if (ctx->keys.num_items != num_substitutions)
+            const bool have_blinding_key = is_elements_policy_map(vars_in);
+            const size_t num_skipped_keys = have_blinding_key ? 1 : 0;
+            if (ctx->keys.num_items != num_substitutions - num_skipped_keys)
                 ret = WALLY_EINVAL; /* non-substituted key in the expression */
-            else if (vars_in && ctx->keys.num_items < vars_in->num_items)
+            else if (vars_in && ctx->keys.num_items + num_skipped_keys < vars_in->num_items)
                 ret = WALLY_EINVAL; /* non-substituted key in substitutions */
             else if (ctx->num_variants > 1 || ctx->num_multipaths > 2)
                 ret = WALLY_EINVAL; /* Solved cardinality must be 1 or 2 */
+            else if ((ctx->features & (WALLY_MS_IS_SLIP77 | WALLY_MS_IS_ELIP150)) &&
+                    !have_blinding_key)
+                ret = WALLY_EINVAL; /* this ct policy requires a blinding key var */
             else if (flags & WALLY_MINISCRIPT_UNIQUE_KEYPATHS)
                 ret = ensure_unique_policy_keys(ctx);
         }
@@ -2858,6 +3124,75 @@ int wally_descriptor_to_script_get_maximum_length(
     return WALLY_OK;
 }
 
+static int descriptor_get_addr(struct wally_descriptor *descriptor,
+                               const unsigned char* script, size_t script_len,
+                               char **output)
+{
+    const struct addr_ver_t *addr_ver = descriptor->addr_ver;
+    char *address = NULL;
+    bool is_segwit = false;
+    int ret = wally_scriptpubkey_to_address(script, script_len,
+                                            addr_ver->network, &address);
+    if (ret == WALLY_EINVAL) {
+        /* Try a segwit address */
+        ret = wally_addr_segwit_from_bytes(script, script_len,
+                                           addr_ver->bech32, 0, &address);
+        is_segwit = true;
+    }
+    if (ret != WALLY_OK)
+        return ret;
+
+#ifndef BUILD_ELEMENTS
+    (void)is_segwit;
+#else
+    if (descriptor->features & WALLY_MS_IS_ELEMENTS) {
+        /* Elements: compute the blinding key and blind the address */
+        unsigned char pubkey[EC_PUBLIC_KEY_LEN];
+        const ms_node *blinding_node = descriptor->top_node->child->child;
+        if (descriptor->features & WALLY_MS_IS_SLIP77) {
+            /* SLIP77 blinding key */
+            const unsigned char* seed;
+            seed = (const unsigned char*)blinding_node->data;
+            ret = wally_asset_blinding_key_to_ec_public_key(seed, 32,
+                                                            script, script_len,
+                                                            pubkey, sizeof(pubkey));
+        } else if (descriptor->features & WALLY_MS_IS_ELIP150) {
+            /* ELIP-150 blinding key */
+            size_t written;
+            ret = generate_script(descriptor, descriptor->top_node->child,
+                                  pubkey, sizeof(pubkey), &written);
+            if (ret == WALLY_OK && written != sizeof(pubkey))
+                ret = WALLY_ERROR; /* Unsupported pubkey - should not happen! */
+            if (ret == WALLY_OK)
+                ret = wally_elip150_public_key_to_ec_public_key(pubkey, sizeof(pubkey),
+                                                                script, script_len,
+                                                                pubkey, sizeof(pubkey));
+        } else
+            ret = WALLY_ERROR; /* FIXME: Support ELIP 151 */
+
+        if (ret == WALLY_OK) {
+            char *conf_addr = NULL;
+            if (is_segwit)
+                ret = wally_confidential_addr_from_addr_segwit(address,
+                                                               addr_ver->bech32,
+                                                               addr_ver->blech32,
+                                                               pubkey, sizeof(pubkey),
+                                                               &conf_addr);
+            else
+                ret = wally_confidential_addr_from_addr(address,
+                                                        addr_ver->elements_prefix,
+                                                        pubkey, sizeof(pubkey),
+                                                        &conf_addr);
+            wally_free_string(address);
+            address = conf_addr;
+            wally_clear(pubkey, sizeof(pubkey));
+        }
+    }
+#endif /* BUILD_ELEMENTS */
+    *output = address;
+    return ret;
+}
+
 int wally_descriptor_to_addresses(const struct wally_descriptor *descriptor,
                                   uint32_t variant, uint32_t multi_index,
                                   uint32_t child_num, uint32_t flags,
@@ -2881,13 +3216,14 @@ int wally_descriptor_to_addresses(const struct wally_descriptor *descriptor,
     if (!(p = wally_malloc(descriptor->script_len)))
         return WALLY_ENOMEM;
 
-    if (descriptor->features & WALLY_MS_IS_ELEMENTS) {
-        /* Disable Elements address generation until:
-         * - It is reconciled with Elements-core, and
-         * - We support blinded addresses
-         */
+#ifdef BUILD_ELEMENTS
+    if (descriptor->features & WALLY_MS_IS_ELEMENTS &&
+       !(descriptor->features & WALLY_MS_ANY_BLINDING_KEY)) {
+        // Elements requires a blinding key to generate addresses
         return WALLY_ERROR;
     }
+#endif
+
     memcpy(&ctx, descriptor, sizeof(ctx));
     ctx.variant = variant;
     if (ctx.max_path_elems &&
@@ -2903,13 +3239,7 @@ int wally_descriptor_to_addresses(const struct wally_descriptor *descriptor,
                 ret = WALLY_ERROR; /* Not enough room - should not happen! */
             else {
                 /* Generate the address corresponding to this script */
-                ret = wally_scriptpubkey_to_address(p, written,
-                                                    ctx.addr_ver->network,
-                                                    &addresses[i]);
-                if (ret == WALLY_EINVAL)
-                    ret = wally_addr_segwit_from_bytes(p, written,
-                                                       ctx.addr_ver->family,
-                                                       0, &addresses[i]);
+                ret = descriptor_get_addr(&ctx, p, written, &addresses[i]);
             }
         }
     }
@@ -3080,14 +3410,33 @@ static const ms_node *descriptor_get_key(const struct wally_descriptor *descript
 int wally_descriptor_get_key(const struct wally_descriptor *descriptor,
                              size_t index, char **output)
 {
-    const ms_node *node = descriptor_get_key(descriptor, index);
+    const ms_node *node = NULL;
+#ifdef BUILD_ELEMENTS
+    if (index == WALLY_MS_BLINDING_KEY_INDEX) {
+        if (descriptor && node_is_ct(descriptor->top_node)) {
+            node = descriptor->top_node->child;
+            if (node && node->kind == KIND_DESCRIPTOR_SLIP77)
+                node = node->child;
+        }
+    } else
+#endif
+        node = descriptor_get_key(descriptor, index);
 
     if (output)
         *output = 0;
     if (!node || !output)
         return WALLY_EINVAL;
 
+#ifdef BUILD_ELEMENTS
+    if (index == WALLY_MS_BLINDING_KEY_INDEX) {
+        if (node->kind == KIND_PRIVATE_KEY || node->kind == KIND_RAW)
+            goto return_hex;
+    }
+#endif
     if (node->kind == KIND_PUBLIC_KEY) {
+#ifdef BUILD_ELEMENTS
+return_hex:
+#endif
         return wally_hex_from_bytes((const unsigned char *)node->data,
                                     node->data_len, output);
     }
@@ -3109,7 +3458,17 @@ int wally_descriptor_get_key(const struct wally_descriptor *descriptor,
 int wally_descriptor_get_key_features(const struct wally_descriptor *descriptor,
                                       size_t index, uint32_t *value_out)
 {
-    const ms_node *node = descriptor_get_key(descriptor, index);
+    const ms_node *node = NULL;
+#ifdef BUILD_ELEMENTS
+    if (index == WALLY_MS_BLINDING_KEY_INDEX) {
+        if (descriptor && node_is_ct(descriptor->top_node)) {
+            node = descriptor->top_node->child;
+            if (node && node->kind == KIND_DESCRIPTOR_SLIP77)
+                node = node->child;
+        }
+    } else
+#endif
+        node = descriptor_get_key(descriptor, index);
 
     if (value_out)
         *value_out = 0;

@@ -22,18 +22,24 @@ struct wally_descriptor;
 #define WALLY_MINISCRIPT_DEPTH_SHIFT      16 /** Shift to convert maximum depth to flags */
 
 /*** miniscript-features Miniscript/Descriptor feature flags */
-#define WALLY_MS_IS_RANGED       0x001 /** Allows key ranges via ``*`` */
-#define WALLY_MS_IS_MULTIPATH    0x002 /** Allows multiple paths via ``<a;b;c>`` */
-#define WALLY_MS_IS_PRIVATE      0x004 /** Contains at least one private key */
-#define WALLY_MS_IS_UNCOMPRESSED 0x008 /** Contains at least one uncompressed key */
-#define WALLY_MS_IS_RAW          0x010 /** Contains at least one raw key */
-#define WALLY_MS_IS_DESCRIPTOR   0x020 /** Contains only descriptor expressions (no miniscript) */
-#define WALLY_MS_IS_X_ONLY       0x040 /** Contains at least one x-only key */
-#define WALLY_MS_IS_PARENTED     0x080 /** Contains at least one key key with a parent key origin */
-#define WALLY_MS_IS_ELEMENTS     0x100 /** Contains Elements expressions or was parsed as Elements */
+#define WALLY_MS_IS_RANGED        0x001 /** Allows key ranges via ``*`` */
+#define WALLY_MS_IS_MULTIPATH     0x002 /** Allows multiple paths via ``<a;b;c>`` */
+#define WALLY_MS_IS_PRIVATE       0x004 /** Contains at least one private key */
+#define WALLY_MS_IS_UNCOMPRESSED  0x008 /** Contains at least one uncompressed key */
+#define WALLY_MS_IS_RAW           0x010 /** Contains at least one raw key */
+#define WALLY_MS_IS_DESCRIPTOR    0x020 /** Contains only descriptor expressions (no miniscript) */
+#define WALLY_MS_IS_X_ONLY        0x040 /** Contains at least one x-only key */
+#define WALLY_MS_IS_PARENTED      0x080 /** Contains at least one key key with a parent key origin */
+#define WALLY_MS_IS_ELEMENTS      0x100 /** Contains Elements expressions or was parsed as Elements */
+#define WALLY_MS_IS_SLIP77        0x200 /** A confidential ct() descriptor with SLIP-77 blinding */
+#define WALLY_MS_IS_ELIP150       0x400 /** A confidential ct() descriptor with ELIP-150 blinding */
+#define WALLY_MS_IS_ELIP151       0x800 /** A confidential ct() descriptor with ELIP-151 blinding */
+#define WALLY_MS_ANY_BLINDING_KEY 0xE00 /** SLIP-77, ELIP-150 or ELIP-151 blinding key present */
 
 /*** ms-canonicalization-flags Miniscript/Descriptor canonicalization flags */
 #define WALLY_MS_CANONICAL_NO_CHECKSUM 0x01 /** Do not include a checksum */
+
+#define WALLY_MS_BLINDING_KEY_INDEX 0xffffffff /* Key index for confidential blinding key */
 
 /**
  * Parse an output descriptor or miniscript expression.
@@ -192,7 +198,8 @@ WALLY_CORE_API int wally_descriptor_get_depth(
  * :param descriptor: Parsed output descriptor or miniscript expression.
  * :param value_out: Destination for the number of keys.
  *
- * .. note:: Repeated keys are counted once for each time they appear.
+ * .. note:: Repeated keys are counted once for each time they appear, and any
+ *|    blinding key within the descriptor is not included in the count.
  */
 WALLY_CORE_API int wally_descriptor_get_num_keys(
     const struct wally_descriptor *descriptor,
@@ -202,13 +209,16 @@ WALLY_CORE_API int wally_descriptor_get_num_keys(
  * Get the string representation of a key in a parsed output descriptor or miniscript expression.
  *
  * :param descriptor: Parsed output descriptor or miniscript expression.
- * :param index: The zero-based index of the key to get.
+ * :param index: The zero-based index of the key to get, or `WALLY_MS_BLINDING_KEY_INDEX`
+ *|    to fetch the descriptors blinding key representaton (if any).
  * :param output: Destination for the resulting string representation.
  *|    The string returned should be freed using `wally_free_string`.
  *
  * .. note:: Keys may be BIP32 xpub/xpriv, WIF or hex pubkeys, and may be
  *|    x-only. The caller can use `wally_descriptor_get_key_features` to
  *|    determine the type of a given key.
+ *
+ * .. note:: Raw private blinding keys are returned as hex, not WIF.
  */
 WALLY_CORE_API int wally_descriptor_get_key(
     const struct wally_descriptor *descriptor,
@@ -219,7 +229,8 @@ WALLY_CORE_API int wally_descriptor_get_key(
  * Get the features of a key in a parsed output descriptor or miniscript expression.
  *
  * :param descriptor: Parsed output descriptor or miniscript expression.
- * :param index: The zero-based index of the key to get.
+ * :param index: The zero-based index of the key to get, or `WALLY_MS_BLINDING_KEY_INDEX`
+ *|    to fetch the descriptors blinding key features (if any).
  * :param value_out: Destination for the resulting :ref:`miniscript-features`.
  */
 WALLY_CORE_API int wally_descriptor_get_key_features(

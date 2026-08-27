@@ -1,5 +1,97 @@
 # Changes
 
+## Version 1.5.6
+
+### Fixed
+- internal: De-optimize some memcpy calls on x86 to prevent leaks via extended registers.
+- descriptor: Require base miniscript expressions for sh()/wsh().
+- descriptor: Reject nested expressions with unconsumed trailing input.
+
+## Version 1.5.5
+
+(Unreleased)
+
+## Version 1.5.4
+
+### Added
+- descriptor: Add support for elements confidential wallet policies.
+- docker: Build amd64/arm64 multi-arch images, migrate to blockstream/wallycore.
+- python: Add support and release wheels for Python 3.14.
+
+### Changed
+- build: Move CI and docker images to Debian Trixie.
+- deps: Bump libsecp256k1-zkp to current master branch, update emsdk.
+- java: update source version to v17 for supported Java installs.
+- js: Move to Node v24, bump fast-uri dependency.
+
+### Fixed
+- python: Remove internal dependency on distutils (which is now deprecated).
+- descriptor: Disallow leading zero in numbers/policy key indices.
+- descriptor: Return WALLY_ENONMEM correctly on out-of-memory errors.
+- elements: Align unblinding behaviour with elements-core.
+- build: Add missing cmake defines.
+- build: Various build and test fixes.
+
+## Version 1.5.3
+
+### Added
+- bip32: Add updated BIP checks to bip32_key_unserialize().
+- build: Add support for fuzzing wally API calls.
+
+### Fixed
+- psbt: Corectly handle allocation failures in psbt_set_global_tx().
+- tx: Avoid quadratic behaviour parsing txs with a huge number of witnesses.
+- tx: Fix parsing Liquid transactions with short commitments.
+- tx: Reject non-corresponding output as per bip341 when signing.
+- map: Fix incorrect clear when reinserting an integer after removing bytes.
+- js: Bump webpack, serialize-javascript and terser-webpack-plugin dependencies.
+- Various minor code and build fixes.
+
+## Version 1.5.2
+
+### Added
+- taproot: Add bip341_control_block_verify().
+
+### Changed
+- map: Ignore duplicates in map_merkle_path_add() for consistency.
+
+### Fixed
+- build: Fix building with the Elements ABI disabled.
+- tx: Fix BIP118 ANYPREVOUTANYSCRIPT sighash computation.
+- psbt: Fix merkle path, witness and buffer length checks when parsing.
+
+## Version 1.5.1
+
+### Added
+- python: Add wheels for Python 3.13, remove support for Python 3.8.
+
+### Fixed
+- python: Fix source builds for newer pip versions.
+- java: Fix tx_get_input_signature_hash to allow passing a null cache to disable caching.
+
+## Version 1.5.0
+
+### Added
+- psbt: Add psbt_get_input_signature_type to get the type of signature required by an input.
+- descriptor: Add support for Elements el-prefixed descriptor builtins as used in rust-elements.
+- descriptor: Add support for parsing Elements ct descriptors with slip77(), elip150() and raw hex blinding keys.
+- descriptor: Add support for generating Elements confidential addresses from ct descriptors.
+- descriptor: Expose functions to perform ELIP-150 blinding key tweaking.
+- crypto: Add ec_public_key_tweak to tweak standard (non-xonly) pubkeys.
+- elements: Add asset_blinding_key_to_ec_public_key to compute the blinding pubkey from a blinding key.
+
+### Changed
+- psbt: Speed up p2tr signing slightly.
+- descriptor: Allow U type children for thresh() expressions.
+- build: Further extend CI coverage for scan-build/valgrind/asan checks.
+
+### Fixed
+- tx: Fix taproot cached hashing when using external sha256 implementations.
+- wasm: Fixes for es6 and cjs.
+- address_to_scriptpubkey: Correctly handle WALLY_NETWORK_BITCOIN_REGTEST.
+- amalgamation: Support all supported standard configurations. Minor improvements to make usage easier/more robust.
+- Various minor code and build fixes.
+
 ## Version 1.4.0
 
 ### Added

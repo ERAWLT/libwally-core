@@ -138,7 +138,8 @@ int wally_tx_witness_stack_clone_alloc(const struct wally_tx_witness_stack *stac
     if (!stack)
         return WALLY_EINVAL;
 
-    ret = wally_tx_witness_stack_init_alloc(stack->items_allocation_len, output);
+    ret = tx_witness_stack_init_alloc(stack->items_allocation_len,
+                                      stack->items_allocation_len, output);
     for (i = 0; ret == WALLY_OK && i < stack->num_items; ++i) {
         ret = wally_tx_witness_stack_set(*output, i,
                                          stack->items[i].witness,
@@ -151,15 +152,16 @@ int wally_tx_witness_stack_clone_alloc(const struct wally_tx_witness_stack *stac
     return ret;
 }
 
-int wally_tx_witness_stack_init_alloc(size_t allocation_len,
-                                      struct wally_tx_witness_stack **output)
+int tx_witness_stack_init_alloc(size_t allocation_len,
+                                size_t max_allocation_len,
+                                struct wally_tx_witness_stack **output)
 {
     OUTPUT_CHECK;
     OUTPUT_ALLOC(struct wally_tx_witness_stack);
 
     if (allocation_len) {
-        if (allocation_len > MAX_WITNESS_ITEMS_ALLOC)
-            allocation_len = MAX_WITNESS_ITEMS_ALLOC;
+        if (allocation_len > max_allocation_len)
+            allocation_len = max_allocation_len;
         (*output)->items = wally_calloc(allocation_len * sizeof(struct wally_tx_witness_item));
         if (!(*output)->items) {
             wally_free(*output);
@@ -170,6 +172,16 @@ int wally_tx_witness_stack_init_alloc(size_t allocation_len,
     (*output)->items_allocation_len = allocation_len;
     (*output)->num_items = 0;
     return WALLY_OK;
+}
+
+int wally_tx_witness_stack_init_alloc(size_t allocation_len,
+                                      struct wally_tx_witness_stack **output)
+{
+    /* The public interface is limited to pre-allocating enough
+     * witness items for a standard tx, and will be slow if adding more
+     */
+    return tx_witness_stack_init_alloc(allocation_len,
+                                       MAX_WITNESS_ITEMS_ALLOC, output);
 }
 
 static int tx_witness_stack_free(struct wally_tx_witness_stack *stack,
@@ -730,7 +742,7 @@ int wally_tx_input_init_alloc(const unsigned char *txhash, size_t txhash_len,
                               script, script_len, witness, *output);
 
     if (ret != WALLY_OK) {
-        clear_and_free(*output, sizeof(struct wally_tx_output));
+        clear_and_free(*output, sizeof(struct wally_tx_input));
         *output = NULL;
     }
     return ret;
@@ -1845,6 +1857,8 @@ int wally_tx_get_weight(const struct wally_tx *tx, size_t *written)
 
 int wally_tx_vsize_from_weight(size_t weight, size_t *written)
 {
+    if (!written)
+        return WALLY_EINVAL;
     *written = (weight + 3) / 4; /* ceil(weight/4) */
     return WALLY_OK;
 }
@@ -2111,6 +2125,8 @@ static int tx_to_bytes(const struct wally_tx *tx,
             p += varbuff_to_bytes(output->rangeproof, output->rangeproof_len, p);
         }
     }
+#else
+    (void)p; /* Prevent scan-build warning in non-elements builds */
 #endif
     *written = n;
     return WALLY_OK;
@@ -2198,7 +2214,7 @@ static int analyze_tx(const unsigned char *bytes, size_t bytes_len,
                       uint32_t flags, size_t *num_inputs, size_t *num_outputs,
                       bool *expect_witnesses)
 {
-    const unsigned char *p = bytes, *end = bytes + bytes_len;
+    const unsigned char *p, *end;
     uint64_t v, num_witnesses;
     size_t i, j;
     struct wally_tx tmp_tx;
@@ -2212,10 +2228,11 @@ static int analyze_tx(const unsigned char *bytes, size_t bytes_len,
         *expect_witnesses = false;
 
     if (!bytes || bytes_len < sizeof(uint32_t) + 2 || (flags & ~WALLY_TX_ALL_FLAGS) ||
-        !num_inputs || !num_outputs || !expect_witnesses || p > end)
+        !num_inputs || !num_outputs || !expect_witnesses)
         return WALLY_EINVAL;
 
-    p += uint32_from_le_bytes(p, &tmp_tx.version);
+    end = bytes + bytes_len;
+    p = bytes + uint32_from_le_bytes(bytes, &tmp_tx.version);
 
     if (is_elements) {
         if (flags & WALLY_TX_FLAG_PRE_BIP144)
@@ -2233,14 +2250,16 @@ static int analyze_tx(const unsigned char *bytes, size_t bytes_len,
 
 #define ensure_n(n) if ((n) > (size_t)(end - p)) return WALLY_EINVAL
 
-#define ensure_varint(dst) ensure_n(varint_length_from_bytes(p)); \
+#define ensure_varint(dst) ensure_n(sizeof(uint8_t)); \
+    ensure_n(varint_length_from_bytes(p)); \
     p += varint_from_bytes(p, (dst))
 
 #define ensure_varbuff(dst) ensure_varint((dst)); \
     ensure_n(*dst)
 
-#define ensure_commitment(dst, explicit_siz, prefix_a, prefix_b) \
-    switch (*dst) { \
+#define ensure_commitment(explicit_siz, prefix_a, prefix_b) \
+    ensure_n(sizeof(uint8_t)); \
+    switch (*p) { \
     case WALLY_TX_ASSET_CT_EMPTY_PREFIX: \
         ensure_n(sizeof(uint8_t)); \
         p++; \
@@ -2258,14 +2277,14 @@ static int analyze_tx(const unsigned char *bytes, size_t bytes_len,
         return WALLY_EINVAL; \
     }
 
-#define ensure_committed_value(dst) \
-    ensure_commitment(dst, WALLY_TX_ASSET_CT_VALUE_UNBLIND_LEN, WALLY_TX_ASSET_CT_VALUE_PREFIX_A, WALLY_TX_ASSET_CT_VALUE_PREFIX_B)
+#define ensure_committed_value() \
+    ensure_commitment(WALLY_TX_ASSET_CT_VALUE_UNBLIND_LEN, WALLY_TX_ASSET_CT_VALUE_PREFIX_A, WALLY_TX_ASSET_CT_VALUE_PREFIX_B)
 
-#define ensure_committed_asset(dst) \
-    ensure_commitment(dst, WALLY_TX_ASSET_CT_ASSET_LEN, WALLY_TX_ASSET_CT_ASSET_PREFIX_A, WALLY_TX_ASSET_CT_ASSET_PREFIX_B)
+#define ensure_committed_asset() \
+    ensure_commitment(WALLY_TX_ASSET_CT_ASSET_LEN, WALLY_TX_ASSET_CT_ASSET_PREFIX_A, WALLY_TX_ASSET_CT_ASSET_PREFIX_B)
 
-#define ensure_committed_nonce(dst) \
-    ensure_commitment(dst, WALLY_TX_ASSET_CT_NONCE_LEN, WALLY_TX_ASSET_CT_NONCE_PREFIX_A, WALLY_TX_ASSET_CT_NONCE_PREFIX_B)
+#define ensure_committed_nonce() \
+    ensure_commitment(WALLY_TX_ASSET_CT_NONCE_LEN, WALLY_TX_ASSET_CT_NONCE_PREFIX_A, WALLY_TX_ASSET_CT_NONCE_PREFIX_B)
 
     ensure_varint(&v);
     *num_inputs = v;
@@ -2287,8 +2306,8 @@ static int analyze_tx(const unsigned char *bytes, size_t bytes_len,
         if (expect_issuance) {
             ensure_n(2 * SHA256_LEN);
             p += 2 * SHA256_LEN;
-            ensure_committed_value(p); /* issuance amount */
-            ensure_committed_value(p); /* inflation keys */
+            ensure_committed_value(); /* issuance amount */
+            ensure_committed_value(); /* inflation keys */
         }
     }
 
@@ -2297,9 +2316,9 @@ static int analyze_tx(const unsigned char *bytes, size_t bytes_len,
 
     for (i = 0; i < *num_outputs; ++i) {
         if (is_elements) {
-            ensure_committed_asset(p);
-            ensure_committed_value(p);
-            ensure_committed_nonce(p);
+            ensure_committed_asset();
+            ensure_committed_value();
+            ensure_committed_nonce();
         } else {
             ensure_n(sizeof(uint64_t));
             p += sizeof(uint64_t);
@@ -2366,7 +2385,7 @@ static int witness_stack_from_bytes(const unsigned char *bytes, struct wally_tx_
     const unsigned char *p = bytes;
     p += varint_from_bytes(p, &num_witnesses);
     if (num_witnesses) {
-        ret = wally_tx_witness_stack_init_alloc(num_witnesses, witness);
+        ret = tx_witness_stack_init_alloc(num_witnesses, num_witnesses, witness);
         if (ret != WALLY_OK)
             goto cleanup;
 
@@ -2480,8 +2499,8 @@ static int tx_from_bytes(const unsigned char *bytes, size_t bytes_len,
             p += varint_from_bytes(p, &num_witnesses);
             if (!num_witnesses)
                 continue;
-            ret = wally_tx_witness_stack_init_alloc(num_witnesses,
-                                                    &(*output)->inputs[i].witness);
+            ret = tx_witness_stack_init_alloc(num_witnesses, num_witnesses,
+                                              &(*output)->inputs[i].witness);
             if (ret != WALLY_OK)
                 goto fail;
 

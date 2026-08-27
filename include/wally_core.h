@@ -30,9 +30,9 @@ extern "C" {
 
 /** Library version */
 #define WALLY_MAJOR_VER 1
-#define WALLY_MINOR_VER 4
-#define WALLY_PATCH_VER 0
-#define WALLY_BUILD_VER 0x10400
+#define WALLY_MINOR_VER 5
+#define WALLY_PATCH_VER 6
+#define WALLY_BUILD_VER 0x10506
 
 /**
  * Initialize wally.
@@ -53,11 +53,11 @@ WALLY_CORE_API int wally_cleanup(uint32_t flags);
 /**
  * Get the version number of the library.
  *
- * :param value: Destination for the library build version. This is the
+ * :param value_out: Destination for the library build version. This is the
  *|    value of `WALLY_BUILD_VER` when the library was compiled.
  */
 WALLY_CORE_API int wally_get_build_version(
-    uint32_t *value);
+    uint32_t *value_out);
 
 #ifndef SWIG
 /**

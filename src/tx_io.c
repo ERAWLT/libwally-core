@@ -10,6 +10,16 @@
 
 #define SIGTYPE_ALL (WALLY_SIGTYPE_PRE_SW | WALLY_SIGTYPE_SW_V0 | WALLY_SIGTYPE_SW_V1)
 
+#if defined(CCAN_CRYPTO_SHA256_USE_OPENSSL) || defined(CCAN_CRYPTO_SHA256_USE_MBEDTLS)
+/* For external sha256 implementations, we cannot cache the sha256 context as
+ * they require extra setup before use that only sha256_init() provides.
+ */
+#define TXIO_CTX_CACHEABLE 0
+#else
+/* For our built-in sha256 implementation we can cache and use the context */
+#define TXIO_CTX_CACHEABLE 1
+#endif
+
 /* Cache keys for data that is constant while signing a given tx.
  * We also cache other data keyed by their binary value directly.
  */
@@ -158,8 +168,8 @@ static void hash_varint(struct sha256_ctx *ctx,
     hash_bytes(ctx, buff, n);
 }
 
-static void hash_varbuff(struct sha256_ctx *ctx,
-                         const unsigned char *bytes, size_t bytes_len)
+void hash_varbuff(struct sha256_ctx *ctx,
+                  const unsigned char *bytes, size_t bytes_len)
 {
     hash_varint(ctx, bytes_len);
     hash_bytes(ctx, bytes, bytes_len);
@@ -214,8 +224,8 @@ static int txio_done(cursor_io *io, uint32_t flags)
 /* Initialize a sha256 context for bip340 tagged hashing.
  * 'hash' must be SHA256(tag), e.g. 'TapSighash', 'TapLeaf' etc.
  */
-static void tagged_hash_init(struct sha256_ctx *ctx,
-                             const unsigned char *hash, size_t hash_len)
+void tagged_hash_init(struct sha256_ctx *ctx,
+                      const unsigned char *hash, size_t hash_len)
 {
     sha256_init(ctx);
     hash_bytes(ctx, hash, hash_len);
@@ -554,6 +564,9 @@ static void txio_hash_tapleaf_hash(cursor_io *io,
                                    bool is_elements)
 {
     const struct wally_map_item *item;
+#ifndef BUILD_ELEMENTS
+    (void)is_elements;
+#endif
     item = io->cache ? wally_map_get(io->cache, tapleaf_script, tapleaf_script_len) : NULL;
     if (item) {
         hash_bytes(&io->ctx, item->value, item->value_len);
@@ -584,13 +597,16 @@ static int legacy_signature_hash(
     const bool sh_none = (sighash & WALLY_SIGHASH_MASK) == WALLY_SIGHASH_NONE;
     const bool sh_single = (sighash & WALLY_SIGHASH_MASK) == WALLY_SIGHASH_SINGLE;
     cursor_io io;
+#ifndef BUILD_ELEMENTS
+    (void)is_elements;
+#endif
 
     /* Note that script can be empty, so we don't check it here */
     if (!tx || !values || BYTES_INVALID(script, script_len) ||
         !bytes_out || len != SHA256_LEN)
         return WALLY_EINVAL;
 
-    if (index >= tx->num_inputs || (sh_single  && index >= tx->num_outputs)) {
+    if (index >= tx->num_inputs || (sh_single && index >= tx->num_outputs)) {
         memset(bytes_out, 0, SHA256_LEN);
         bytes_out[0] = 0x1;
         return WALLY_OK;
@@ -761,12 +777,14 @@ static int bip143_signature_hash(
 static void txio_bip341_init(cursor_io *io,
                              const unsigned char *genesis_blockhash, size_t genesis_blockhash_len)
 {
-    const struct wally_map_item *item;
-    item = io->cache ? wally_map_get_integer(io->cache, TXIO_SHA_TAPSIGHASH_CTX) : NULL;
-    if (item) {
-        /* Note we hash the intial sha256_ctx itself here and so memcpy it */
-        memcpy(&io->ctx, item->value, item->value_len);
-        return;
+    if (TXIO_CTX_CACHEABLE && io->cache) {
+        const struct wally_map_item *item = NULL;
+        item = wally_map_get_integer(io->cache, TXIO_SHA_TAPSIGHASH_CTX);
+        if (item) {
+            /* Note we cached the initial sha256_ctx itself here and so memcpy it */
+            memcpy(&io->ctx, item->value, item->value_len);
+            return;
+        }
     }
 
     tagged_hash_init(&io->ctx, TAPSIGHASH_SHA256(genesis_blockhash != NULL), SHA256_LEN);
@@ -774,7 +792,7 @@ static void txio_bip341_init(cursor_io *io,
         hash_bytes(&io->ctx, genesis_blockhash, genesis_blockhash_len);
         hash_bytes(&io->ctx, genesis_blockhash, genesis_blockhash_len);
     }
-    if (io->cache)
+    if (TXIO_CTX_CACHEABLE && io->cache)
         wally_map_add_integer(io->cache, TXIO_SHA_TAPSIGHASH_CTX,
                               (const unsigned char*)&io->ctx, sizeof(io->ctx));
 }
@@ -814,7 +832,9 @@ static int bip341_signature_hash(
     const bool sh_anyprevout_anyscript = bip341_is_input_hash_type(sighash, WALLY_SIGHASH_ANYPREVOUTANYSCRIPT);
     cursor_io io;
 
-    if (index >= tx->num_inputs || (annex && *annex != 0x50))
+    if (index >= tx->num_inputs ||
+        (output_type == WALLY_SIGHASH_SINGLE && index >= tx->num_outputs) ||
+        (annex && *annex != 0x50))
         return WALLY_EINVAL;
 
     if (is_elements) {
@@ -892,7 +912,10 @@ static int bip341_signature_hash(
     }
     /* Input data */
     hash_u8(&io.ctx, (tapleaf_script ? 1 : 0) * 2 + (annex ? 1 : 0)); /* spend_type */
-    if (sh_anyonecanpay || sh_anyprevout) {
+    if (sh_anyprevout_anyscript) {
+        // Note that this means sh_anyonecanpay is set so we check this first
+        hash_le32(&io.ctx, tx->inputs[index].sequence); /* nSequence */
+    } else if (sh_anyonecanpay || sh_anyprevout) {
         if (sh_anyonecanpay) {
 #ifdef BUILD_ELEMENTS
             if (is_elements)
@@ -907,8 +930,6 @@ static int bip341_signature_hash(
         else
 #endif
             txio_hash_input(&io, tx, index, scripts, values, NULL, 0, WALLY_SIGTYPE_SW_V1);
-    } else if (sh_anyprevout_anyscript) {
-        hash_le32(&io.ctx, tx->inputs[index].sequence); /* nSequence */
     } else {
         hash_le32(&io.ctx, index); /* input_index */
     }
@@ -952,7 +973,6 @@ int wally_tx_get_input_signature_hash(
 {
     size_t is_elements = 0;
     uint32_t sighash_type = flags & WALLY_SIGTYPE_MASK;
-    int ret = WALLY_EINVAL;
 
     if (!tx || !tx->num_inputs || !tx->num_outputs || !values ||
         BYTES_INVALID(script, script_len) || key_version > 1 ||
@@ -962,11 +982,11 @@ int wally_tx_get_input_signature_hash(
         !flags || (flags & ~SIGTYPE_ALL) || !bytes_out || len != SHA256_LEN)
         return WALLY_EINVAL;
 
-    if ((ret = wally_tx_is_elements(tx, &is_elements)) != WALLY_OK)
-        return ret;
-#ifndef BUILD_ELEMENTS
-    if (is_elements)
+#ifdef BUILD_ELEMENTS
+    if (wally_tx_is_elements(tx, &is_elements) != WALLY_OK)
         return WALLY_EINVAL;
+#else
+    (void)is_elements;
 #endif
 
     switch (sighash) {
